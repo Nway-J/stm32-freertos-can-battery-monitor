@@ -29,6 +29,9 @@
 // 电池分压上方10k、下方20k，还原比例为1.5。
 #define SENSOR_CELL_GAIN        1.5f
 
+/* 只用于CLI、CAN和OLED显示的电压滑动平均窗口。 */
+#define SENSOR_DISPLAY_VOLTAGE_WINDOW 16U
+
 // 沿用当前NTC低端测试阈值。
 #define SENSOR_NTC_ADC_LOW      16U
 
@@ -37,6 +40,22 @@
 
 // 保存最近一次完整快照；只由Sensor_ServiceUpdate写入。
 static SensorSample_t g_latest_sample;
+
+/* 最近一次显示快照；电压为滑动平均，其他字段来自最新原始快照。 */
+static SensorSample_t g_latest_display_sample;
+
+/*
+ * 电压窗口使用整数毫伏，避免长期浮点累加误差。
+ * 该状态只有SensorTask写入，不需要单独加锁。
+ */
+static uint16_t g_voltage_mv_window[SENSOR_DISPLAY_VOLTAGE_WINDOW];
+static uint32_t g_voltage_mv_sum = 0U;
+static uint8_t g_voltage_window_count = 0U;
+static uint8_t g_voltage_window_index = 0U;
+
+/* 已经通过10mV量化和死区判定、真正交给显示端的电压。 */
+static uint16_t g_display_voltage_mv = 0U;
+static uint8_t g_display_voltage_initialized = 0U;
 
 // 保存最近一次分配的快照序号；0保留给“尚无快照”。
 static uint32_t g_sample_sequence = 0U;
@@ -131,10 +150,22 @@ void Sensor_Convert(uint16_t adc0, uint16_t adc1, SensorSample_t *sample)
 void Sensor_ServiceInit(void)
 {
     SensorSample_t empty_sample = {0};
+    uint8_t index;
 
     g_latest_sample = empty_sample;
+    g_latest_display_sample = empty_sample;
     g_sample_sequence = 0U;
     g_has_sample = 0U;
+    g_voltage_mv_sum = 0U;
+    g_voltage_window_count = 0U;
+    g_voltage_window_index = 0U;
+    g_display_voltage_mv = 0U;
+    g_display_voltage_initialized = 0U;
+
+    for (index = 0U; index < SENSOR_DISPLAY_VOLTAGE_WINDOW; index++)
+    {
+        g_voltage_mv_window[index] = 0U;
+    }
 }
 
 /* 尝试接收并发布一组新的双通道快照。 */
@@ -142,8 +173,11 @@ uint8_t Sensor_ServiceUpdate(uint32_t now_ms)
 {
     uint16_t adc0;
     uint16_t adc1;
+    uint16_t voltage_mv;
+    uint32_t average_mv;
     uint32_t next_sequence;// 下一帧快照序号
     SensorSample_t new_sample;// 局部对象，避免对外暴露不完整的快照
+    SensorSample_t display_sample; /* 供CLI/CAN读取的平均电压快照。 */
 
     // 没有新的DMA半缓冲或全缓冲时，不改变现有快照。
     if (ADC_ReadSafe(&adc0, &adc1) == 0U)
@@ -165,6 +199,61 @@ uint8_t Sensor_ServiceUpdate(uint32_t now_ms)
     new_sample.sequence = next_sequence;
     new_sample.timestamp_ms = now_ms;
 
+    /*
+     * 原始快照保持不变；显示快照只平滑有效电压。
+     * 窗口未填满时按已有样本数平均，因此首帧可以立即显示。
+     */
+    display_sample = new_sample;
+    if (new_sample.voltage_valid != 0U)
+    {
+        voltage_mv = (uint16_t)(new_sample.cell_voltage_v * 1000.0f + 0.5f);
+
+        if (g_voltage_window_count < SENSOR_DISPLAY_VOLTAGE_WINDOW)
+        {
+            g_voltage_window_count++;
+        }
+        else
+        {
+            g_voltage_mv_sum -= g_voltage_mv_window[g_voltage_window_index];
+        }
+
+        g_voltage_mv_window[g_voltage_window_index] = voltage_mv;
+        g_voltage_mv_sum += voltage_mv;
+        g_voltage_window_index++;
+        if (g_voltage_window_index >= SENSOR_DISPLAY_VOLTAGE_WINDOW)
+        {
+            g_voltage_window_index = 0U;
+        }
+
+        average_mv = (g_voltage_mv_sum +
+                      (uint32_t)(g_voltage_window_count / 2U)) /
+                     (uint32_t)g_voltage_window_count;
+
+        /*
+         * 首帧立即四舍五入到10mV档位。以后只有平均值与当前显示值
+         * 相差至少10mV才换档，避免在相邻末位之间反复翻转。
+         */
+        if (g_display_voltage_initialized == 0U)
+        {
+            g_display_voltage_mv =
+                (uint16_t)(((average_mv + 5U) / 10U) * 10U);
+            g_display_voltage_initialized = 1U;
+        }
+        else if (((average_mv >= g_display_voltage_mv) &&
+                  ((average_mv - g_display_voltage_mv) >= 10U)) ||
+                 ((average_mv < g_display_voltage_mv) &&
+                  ((uint32_t)g_display_voltage_mv - average_mv >= 10U)))
+        {
+            g_display_voltage_mv =
+                (uint16_t)(((average_mv + 5U) / 10U) * 10U);
+        }
+
+        display_sample.cell_voltage_v =
+            (float)g_display_voltage_mv / 1000.0f;
+        display_sample.pa0_voltage_v =
+            display_sample.cell_voltage_v / SENSOR_CELL_GAIN;
+    }
+
     // 完整构造后一次发布，当前裸机协作式调度下不会出现任务并发复制。
     /*
     * new_sample的浮点换算已经在临界区外完成。
@@ -175,6 +264,7 @@ uint8_t Sensor_ServiceUpdate(uint32_t now_ms)
     taskENTER_CRITICAL();    //
 
     g_latest_sample = new_sample;
+    g_latest_display_sample = display_sample;
     g_sample_sequence = next_sequence;
     g_has_sample = 1U;
 
@@ -199,7 +289,7 @@ uint8_t Sensor_GetLatest(SensorSample_t *sample)
         return 0U;
     }
 
-    taskENTER_CRITICAL();    // 保护对全局快照的访问，防止被SensorTask并发修改
+    taskENTER_CRITICAL();    // 进入临界区，保护对全局快照的访问，防止被SensorTask并发修改
 
     sample_available = g_has_sample;
     if(sample_available != 0U)
@@ -207,6 +297,27 @@ uint8_t Sensor_GetLatest(SensorSample_t *sample)
         *sample = g_latest_sample;
     }
     taskEXIT_CRITICAL();    
+
+    return sample_available;
+}
+
+/* 复制仅供显示和通信使用的平均电压快照。 */
+uint8_t Sensor_GetLatestDisplay(SensorSample_t *sample)
+{
+    uint8_t sample_available;
+
+    if (sample == 0)
+    {
+        return 0U;
+    }
+
+    taskENTER_CRITICAL();
+    sample_available = g_has_sample;
+    if (sample_available != 0U)
+    {
+        *sample = g_latest_display_sample;
+    }
+    taskEXIT_CRITICAL();
 
     return sample_available;
 }
@@ -228,4 +339,3 @@ uint8_t Sensor_IsFresh(const SensorSample_t *sample,
 
     return 1U;
 }
-

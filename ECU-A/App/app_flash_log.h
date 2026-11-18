@@ -123,4 +123,3 @@ uint8_t FlashLog_Clear(void);
 
 
 #endif
-

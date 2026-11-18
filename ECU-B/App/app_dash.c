@@ -12,17 +12,18 @@
 // 6. 校验关键状态报文CRC8，错误报文不更新业务数据
 // 7. 校验温度报文CRC8和Alive Counter，错误报文不更新温度
 // 8. 单类报文超时时只标记对应数据失效，其他有效数据继续显示
-// 8. 温度报文超时时停止显示旧温度，但保留电压、SOC和故障显示
+// 8. 温度报文超时时停止显示旧温度，但保留其他新鲜数据
 // 9. 校验故障报文CRC8和Alive Counter，错误报文不能修改当前故障状态
 // 10. 故障报文超时时保留最后可信故障掩码，并显示通信丢失
 
 // CAN报文：
 // 0x301
 //   Byte0~1 Cell Voltage(mV)
-//   Byte2    SOC(%)
+//   Byte2    SOH(%)，0xFF表示无有效SOH
 //   Byte3    Charge State
 //   Byte4低4位 Alive Counter(0~15循环)
-//   Byte5~6 Reserved
+//   Byte5    SOC(%)，0xFF表示无有效SOC
+//   Byte6    Reserved
 //   Byte7    CRC8 of Byte0~Byte6
 //
 // 0x302
@@ -35,6 +36,13 @@
 // 0x303
 //   Byte0~1 Active Fault Mask, high byte first
 //   Byte2~3 Reserved
+//   Byte4低4位 Alive Counter(0~15循环)
+//   Byte5~6 Reserved
+//   Byte7    CRC8 of Byte0~Byte6
+//
+// 0x304
+//   Byte0~1 Signed Current(mA), high byte first; positive=discharge
+//   Byte2~3 Signed Power(mW), high byte first
 //   Byte4低4位 Alive Counter(0~15循环)
 //   Byte5~6 Reserved
 //   Byte7    CRC8 of Byte0~Byte6
@@ -57,6 +65,9 @@
 // 0x303每100ms发送；连续500ms没有收到有效帧则认为故障状态通信超时。
 #define CAN_303_TIMEOUT_MS        500U
 
+// 0x304每100ms发送；连续500ms没有收到有效帧则认为电流数据超时。
+#define CAN_304_TIMEOUT_MS        500U
+
 // 通信恢复后仍让0x301丢失提示至少显示2秒，不阻塞主循环。
 #define CAN_301_NOTICE_HOLD_MS   2000U
 
@@ -77,7 +88,8 @@ volatile BMS_DisplayData_t g_dash_data = {0};
 void Dash_Init(void)
 {
     memset((void *)&g_dash_data, 0, sizeof(g_dash_data));
-
+    g_dash_data.soc = 0xFFU;
+    g_dash_data.soh = 0xFFU;
 }
 
 
@@ -105,7 +117,7 @@ void Dash_UpdateData(CAN_Frame_t *frame)
     switch(frame->id)
     {
         //------------------------------------------------------
-        // 电压 + SOC + 状态
+        // 电压 + SOH + 状态
         //------------------------------------------------------
         case CAN_ID_BMS_VOLTAGE:
         {
@@ -149,7 +161,7 @@ void Dash_UpdateData(CAN_Frame_t *frame)
 
                 /*
                 * 直接离开这个case：
-                * 不更新电压、SOC、Alive Counter和接收时间。
+                * 不更新电压、SOH、Alive Counter和接收时间。
                 */
                 recognized = 0U;
                 break;
@@ -163,8 +175,8 @@ void Dash_UpdateData(CAN_Frame_t *frame)
                             ((uint16_t)frame->data[0] << 8) |
                             frame->data[1];
 
-                        g_dash_data.soc =
-                            frame->data[2];
+                        g_dash_data.soh =
+                            BMS_UnpackVoltageSoh(frame);
 
                         g_dash_data.chg_state =
                             frame->data[3];
@@ -404,6 +416,66 @@ void Dash_UpdateData(CAN_Frame_t *frame)
                 break;
             }
 
+        //------------------------------------------------------
+        // 电流 + 功率
+        //------------------------------------------------------
+        case CAN_ID_BMS_CURRENT:
+        {
+            if (frame->dlc != 8U)
+            {
+                g_dash_data.crc_304_error = 1U;
+                g_dash_data.crc_304_error_count++;
+                recognized = 0U;
+                break;
+            }
+
+            g_dash_data.last_304_received_crc = frame->data[7];
+            g_dash_data.last_304_calculated_crc =
+                BMS_CalculateCRC8(frame->data, 7U);
+
+            if (g_dash_data.last_304_calculated_crc !=
+                g_dash_data.last_304_received_crc)
+            {
+                g_dash_data.crc_304_error = 1U;
+                g_dash_data.crc_304_error_count++;
+                recognized = 0U;
+                break;
+            }
+
+            g_dash_data.crc_304_error = 0U;
+            alive_counter = BMS_Unpack304Alive(frame);
+
+            if (g_dash_data.received_304 != 0U)
+            {
+                expected_alive =
+                    (uint8_t)((g_dash_data.last_304_alive + 1U) &
+                              CAN_304_ALIVE_MASK);
+                if (alive_counter != expected_alive)
+                {
+                    g_dash_data.alive_304_error = 1U;
+                    g_dash_data.alive_304_error_count++;
+                }
+                else
+                {
+                    g_dash_data.alive_304_error = 0U;
+                }
+            }
+            else
+            {
+                g_dash_data.alive_304_error = 0U;
+            }
+
+            g_dash_data.last_304_alive = alive_counter;
+            g_dash_data.current_ma = BMS_UnpackCurrentMa(frame);
+            g_dash_data.power_mw = BMS_UnpackPowerMw(frame);
+            g_dash_data.soc = BMS_UnpackCurrentSoc(frame);
+            g_dash_data.valid = 1U;
+            g_dash_data.received_304 = 1U;
+            g_dash_data.last_304_rx_tick = rx_tick;
+            g_dash_data.comm_304_timeout = 0U;
+            break;
+        }
+
         default:
             recognized = 0U;
             break;
@@ -515,6 +587,19 @@ void Dash_UpdateCommStatus(uint32_t now_ms)
                             g_dash_data.last_303_rx_tick) >=
                 CAN_303_TIMEOUT_MS) ? 1U : 0U;
         }
+
+    /* 电流报文使用自己的时间戳，其他报文不能掩盖0x304丢失。 */
+    if (g_dash_data.received_304 == 0U)
+    {
+        g_dash_data.comm_304_timeout =
+            (now_ms >= CAN_304_TIMEOUT_MS) ? 1U : 0U;
+    }
+    else
+    {
+        g_dash_data.comm_304_timeout =
+            ((uint32_t)(now_ms - g_dash_data.last_304_rx_tick) >=
+             CAN_304_TIMEOUT_MS) ? 1U : 0U;
+    }
             
 }
 
@@ -533,18 +618,28 @@ void Dash_RefreshDisplay(void)
     const char *fault_name;
     uint32_t now_ms;
     uint8_t status_301_unavailable;
+    uint8_t soc_unavailable;
+    uint8_t soh_unavailable;
 
     now_ms = GetTick();
     Dash_UpdateCommStatus(now_ms);
 
     /*
-     * 0x301同时携带电压、SOC和运行状态。
+     * 0x301同时携带电压、SOH和运行状态。
      * 通信真正超时，或丢失提示仍在2秒保持期内，
      * 这三项数据都不应继续伪装成实时数据。
      */
     status_301_unavailable =
         ((g_dash_data.comm_301_timeout != 0U) ||
          (g_dash_data.comm_301_notice_active != 0U)) ? 1U : 0U;
+    soc_unavailable =
+        ((g_dash_data.comm_304_timeout != 0U) ||
+         (g_dash_data.received_304 == 0U) ||
+         (g_dash_data.soc == 0xFFU)) ? 1U : 0U;
+    soh_unavailable =
+        ((status_301_unavailable != 0U) ||
+         (g_dash_data.received_301 == 0U) ||
+         (g_dash_data.soh == 0xFFU)) ? 1U : 0U;
 
     // 收到过BMS报文后又连续1000ms全部丢失，报告整条CAN通信中断。
     if ((g_dash_data.valid != 0U) &&
@@ -610,6 +705,12 @@ void Dash_RefreshDisplay(void)
 
                 break;
 
+            case CAN_STATUS_MONITOR:
+
+                OLED_ShowString(0,1,"MONITOR");
+
+                break;
+
             default:
 
                 OLED_ShowString(0,1,"STANDBY");
@@ -627,7 +728,7 @@ void Dash_RefreshDisplay(void)
     //
     // 4150
     // ->
-    // 4.150V
+    // 4.15V
     //----------------------------------------------------------
 
     if (status_301_unavailable != 0U)
@@ -639,9 +740,9 @@ void Dash_RefreshDisplay(void)
         snprintf(
             line,
             sizeof(line),
-            "Cell:%d.%03dV",
+            "Cell:%d.%02dV",
             g_dash_data.cell_mv / 1000U,
-            g_dash_data.cell_mv % 1000U);
+            (g_dash_data.cell_mv % 1000U) / 10U);
 
         OLED_ShowString(0,2,line);
     }
@@ -671,22 +772,60 @@ void Dash_RefreshDisplay(void)
     }
 
     //----------------------------------------------------------
-    // SOC
+    // SOC来自0x304，SOH来自0x301，分别按各自报文判断新鲜度。
     //----------------------------------------------------------
 
-    if (status_301_unavailable != 0U)
+    if ((soc_unavailable != 0U) && (soh_unavailable != 0U))
     {
-        OLED_ShowString(0,4,"SOC:CAN LOST");
+        OLED_ShowString(0,4,"SOC:-- SOH:--");
+    }
+    else if (soc_unavailable != 0U)
+    {
+        snprintf(line, sizeof(line),
+                 "SOC:-- SOH:%u%%", (unsigned int)g_dash_data.soh);
+        OLED_ShowString(0,4,line);
+    }
+    else if (soh_unavailable != 0U)
+    {
+        snprintf(line, sizeof(line),
+                 "SOC:%u%% SOH:--", (unsigned int)g_dash_data.soc);
+        OLED_ShowString(0,4,line);
     }
     else
     {
-        snprintf(
-            line,
-            sizeof(line),
-            "SOC:%d%%",
-            g_dash_data.soc);
-
+        snprintf(line, sizeof(line),
+                 "SOC:%u%% SOH:%u%%",
+                 (unsigned int)g_dash_data.soc,
+                 (unsigned int)g_dash_data.soh);
         OLED_ShowString(0,4,line);
+    }
+
+    //----------------------------------------------------------
+    // 电流：正数表示放电，负数表示充电。
+    //----------------------------------------------------------
+    if (g_dash_data.comm_304_timeout != 0U)
+    {
+        OLED_ShowString(0,5,"I:CAN LOST");
+    }
+    else if (g_dash_data.received_304 == 0U)
+    {
+        OLED_ShowString(0,5,"I:WAIT");
+    }
+    else if (g_dash_data.current_ma < 0)
+    {
+        snprintf(line,
+                 sizeof(line),
+                 "I:-%dmA",
+                 (int)(-(int32_t)g_dash_data.current_ma));
+        OLED_ShowString(0,5,line);
+    }
+    else
+    {
+        snprintf(line,
+                 sizeof(line),
+                 "I:+%dmA",
+                 (int)g_dash_data.current_ma);
+        OLED_ShowString(0,5,line);
     }
 
 //----------------------------------------------------------
@@ -711,7 +850,7 @@ void Dash_RefreshDisplay(void)
                 "F:%04X CAN LOST",
                 (unsigned int)g_dash_data.fault);
 
-            OLED_ShowString(0,5,line);
+            OLED_ShowString(0,6,line);
         }
         else
         {
@@ -719,12 +858,12 @@ void Dash_RefreshDisplay(void)
             * 上电后从未收到有效故障报文，
             * 此时没有可信的历史故障掩码。
             */
-            OLED_ShowString(0,5,"Fault:CAN LOST");
+            OLED_ShowString(0,6,"Fault:CAN LOST");
         }
     }
     else if (g_dash_data.fault == 0U)
     {
-        OLED_ShowString(0,5,"Fault:NONE");
+        OLED_ShowString(0,6,"Fault:NONE");
     }
     else
     {
@@ -756,7 +895,7 @@ void Dash_RefreshDisplay(void)
                  "F:%04X %s",
                  (unsigned int)g_dash_data.fault,
                  fault_name);
-        OLED_ShowString(0,5,line);
+        OLED_ShowString(0,6,line);
     }
 
     //----------------------------------------------------------
@@ -765,4 +904,3 @@ void Dash_RefreshDisplay(void)
 
     OLED_Refresh();
 }
-

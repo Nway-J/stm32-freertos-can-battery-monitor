@@ -37,6 +37,7 @@
  
 #include "app_flash_log.h"
 #include "app_fault_manager.h"
+#include "app_soc.h"
 
 /*
  * FreeRTOS静态队列需要三部分：
@@ -120,6 +121,7 @@ static void FaultEvent_ClearEvent(volatile FaultEvent_t *event)
     event->event_type = 0U; 
     event->bms_state = 0U; 
     event->valid_flags = 0U; 
+    event->soc_percent = 0xFFU;
 } 
  
 void FaultEvent_Init(void)
@@ -193,7 +195,8 @@ uint8_t FaultEvent_Push(FaultEventType_t event_type, //故障确认还是故障�
                         uint8_t bms_state, //BMS状态机状态，取值范围0~255
                         uint32_t timestamp_ms) //事件发生时间，单位ms
 { 
-    FaultEvent_t event; 
+    FaultEvent_t event;          /* 在栈上组装完整后按值复制进Queue。 */
+    SocSnapshot_t soc_snapshot;  /* 故障边沿发生时的SOC快照。 */
  
     /*
      * 没有故障变化，或者事件类型非法时，
@@ -226,6 +229,7 @@ uint8_t FaultEvent_Push(FaultEventType_t event_type, //故障确认还是故障�
     event.event_type = (uint8_t)event_type;
     event.bms_state = bms_state;
     event.valid_flags = 0U;
+    event.soc_percent = 0xFFU;
 
     /*
      * 电压和温度分别判断有效性。
@@ -252,6 +256,17 @@ uint8_t FaultEvent_Push(FaultEventType_t event_type, //故障确认还是故障�
             event.valid_flags |=
                 FAULT_EVENT_VALID_TEMPERATURE;
         }
+    }
+
+    /*
+     * SOC也必须在故障边沿发生时复制。若等到低优先级日志任务写Flash
+     * 时再读取，记录到的可能已经是数百毫秒后的SOC。
+     */
+    if (Soc_GetSnapshot(&soc_snapshot) != 0U)
+    {
+        event.soc_percent = (uint8_t)(
+            (soc_snapshot.soc_centi_percent + 50U) / 100U);
+        event.valid_flags |= FAULT_EVENT_VALID_SOC;
     }
 
     /*
@@ -382,7 +397,7 @@ uint8_t FaultEvent_Pop(
  *
  * 队列为空时立即返回，不占用调度循环时间。
  */
-void FaultEvent_ProcessOne(TickType_t wait_ticks)
+uint8_t FaultEvent_ProcessOne(TickType_t wait_ticks)
 {
     FaultEvent_t event;
     uint8_t flash_write_ok;
@@ -399,7 +414,7 @@ void FaultEvent_ProcessOne(TickType_t wait_ticks)
         * 队列为空或接收失败时，event中没有有效数据，
         * 必须立即返回，不能继续访问它。
         */
-        return;
+        return 0U;
     }
 
     /*
@@ -426,4 +441,6 @@ void FaultEvent_ProcessOne(TickType_t wait_ticks)
            (unsigned int)event.active_mask,
            (unsigned long)event.timestamp_ms,
            (unsigned int)flash_write_ok);
+
+    return 1U;
 }

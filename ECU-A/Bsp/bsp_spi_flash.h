@@ -46,4 +46,3 @@ void XM25QH32_Write_NoCheck(uint8_t *buffer, uint32_t addr, uint16_t len);
 void XM25QH32_Write(uint8_t *buffer,uint32_t addr,uint16_t len);
 
 #endif
-

@@ -66,9 +66,13 @@ typedef struct
 
     uint8_t  temp;             // 温度
 
-    uint8_t  soc;              // SOC
+    uint8_t  soc;              // 0x304携带的SOC，0xFF表示无效
+    uint8_t  soh;              // 0x301携带的SOH，0xFF表示无效
 
     uint16_t fault;            // 0x303携带的16位活动故障掩码
+
+    int16_t current_ma;        // 0x304携带的有符号电流：正=放电，负=充电
+    int16_t power_mw;          // 0x304携带的有符号功率
 
     volatile uint8_t valid;    // 是否收到过数据
 
@@ -77,6 +81,7 @@ typedef struct
     uint32_t last_301_rx_tick; // 最近一次收到0x301的时间，用于独立超时判断
     uint32_t last_302_rx_tick;  // 最近一次收到CRC正确的温度报文的时间
     uint32_t last_303_rx_tick;  // 最近一次收到CRC正确的故障报文的时间
+    uint32_t last_304_rx_tick;  // 最近一次收到CRC正确的电流报文的时间
 
     uint32_t comm_301_notice_since_ms; // 本次0x301丢失提示开始显示的时间
 
@@ -89,23 +94,30 @@ typedef struct
     uint32_t alive_303_error_count; // 故障报文序号不连续的累计次数
     uint32_t crc_303_error_count;   // 故障报文CRC校验失败的累计次数
 
+    uint32_t alive_304_error_count; // 电流报文序号不连续的累计次数
+    uint32_t crc_304_error_count;   // 电流报文CRC校验失败的累计次数
+
     uint8_t received_301;      // 0=上电后尚未收到0x301，1=至少成功收到过一次
     uint8_t received_302;      // 0=上电后尚未收到0x302，1=至少成功收到过一次
     uint8_t received_303;     // 0=尚未收到有效故障报文，1=至少收到过一次
+    uint8_t received_304;     // 0=尚未收到有效电流报文，1=至少收到过一次
 
     uint8_t comm_301_timeout;  // 1=0x301已经连续500ms没有到达
     uint8_t comm_302_timeout;  //  1=连续1500ms没有收到CRC正确的温度报文
     uint8_t comm_303_timeout;  //  1=连续500ms没有收到CRC正确的故障报文
+    uint8_t comm_304_timeout;  //  1=连续500ms没有收到CRC正确的电流报文
 
     uint8_t comm_301_notice_active; // 1=OLED仍需显示0x301丢失提示
 
     uint8_t last_301_alive;     // 最近一帧0x301携带的Alive Counter（0~15）
     uint8_t last_302_alive;     // 最近一帧0x302携带的Alive Counter（0~15）
     uint8_t last_303_alive;    // 最近一帧有效故障报文的Alive Counter
+    uint8_t last_304_alive;    // 最近一帧有效电流报文的Alive Counter
 
     uint8_t alive_301_error;    // 1=本次0x301序号不连续，下一帧连续时自动清零
     uint8_t alive_302_error;    // 1=本次0x302序号不连续，下一帧连续时自动清零
     uint8_t alive_303_error;    // 1=本次故障报文序号不连续，下一帧连续时清零
+    uint8_t alive_304_error;    // 1=本次电流报文序号不连续，下一帧连续时清零
    /*
     * 1表示最近收到的关键状态报文CRC错误；
     * 下一帧CRC正确时自动恢复为0。
@@ -113,6 +125,7 @@ typedef struct
     uint8_t crc_301_error;  //最近一帧CRC是否错误
     uint8_t crc_302_error;  //最近一帧温度报文CRC是否错误
     uint8_t crc_303_error;  // 1=最近一帧故障报文CRC错误
+    uint8_t crc_304_error;  // 1=最近一帧电流报文CRC错误
 
     /*
     * 最近一帧报文中携带的CRC。
@@ -121,6 +134,7 @@ typedef struct
     uint8_t last_301_received_crc; //报文自己携带的CRC
     uint8_t last_302_received_crc;//最近一帧温度报文自己携带的CRC。
     uint8_t last_303_received_crc; // 最近一帧故障报文携带的CRC
+    uint8_t last_304_received_crc; // 最近一帧电流报文携带的CRC
 
     /*
     * ECU-B根据前7个字节重新计算出的CRC。
@@ -129,6 +143,7 @@ typedef struct
     uint8_t last_301_calculated_crc; //ECU-B重新计算的电压CRC
     uint8_t last_302_calculated_crc; //ECU-B根据温度报文前7个字节重新计算的CRC。
     uint8_t last_303_calculated_crc; // ECU-B重新计算的故障报文CRC
+    uint8_t last_304_calculated_crc; // ECU-B重新计算的电流报文CRC
 } BMS_DisplayData_t;
 
 // CAN中断写入、主循环读取，volatile要求每次都从实际内存取值。

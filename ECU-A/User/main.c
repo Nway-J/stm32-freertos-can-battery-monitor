@@ -12,7 +12,7 @@
  *
  * 当前迁移阶段：
  * FreeRTOS已经接管CPU调度。
- * Sensor、BMS、CAN、FaultLog和Health已经迁移为独立任务；
+ * Sensor、Current、BMS、CAN、FaultLog和Health已经迁移为独立任务；
  * LED状态指示由BmsTask统一处理，裸机Scheduler已停止使用；
  * DiagnosticTask负责CLI和资源诊断功能。
  *
@@ -38,6 +38,7 @@
 // 引入板级GPIO、蜂鸣器和通信驱动。
 #include "bsp_gpio.h"
 #include "bsp_buzzer.h"
+#include "bsp_load_switch.h"
 #include "bsp_usart.h"
 #include "bsp_can.h"
 
@@ -48,6 +49,10 @@
 
 // 引入应用层传感器、日志和事件接口。
 #include "app_sensor.h"
+#include "app_current.h"
+#include "app_soc.h"
+#include "app_soc_storage.h"
+#include "app_flash_access.h"
 #include "app_flash_log.h"
 #include "app_event.h"
 
@@ -71,10 +76,12 @@ volatile uint16_t g_spi_flash_id = 0U;
 // 程序入口。
 int main(void)
 {
+    /* 用于接收上电扫描得到的最新有效SOC记录。 */
+    SocPersistentState_t restored_soc;
     /*
      * FreeRTOS使用BASEPRI管理可调用内核API的中断。
      * STM32F103的4个优先级位全部作为抢占优先级，不再划分子优先级。
-     * 当前虽然仍运行裸机调度器，但先完成平台配置，为下一步启动内核做准备。
+     * 当前由FreeRTOS接管调度，所有可调用内核API的中断都必须符合该分组。
      */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
 
@@ -82,6 +89,8 @@ int main(void)
     LED_Init();
     KEY_Init();
     BUZZER_Init();
+    /* TPS22919默认关闭；只有BMS进入MONITOR后才允许负载供电。 */
+    LoadSwitch_Init();
     USART1_Init();
 
     /*
@@ -89,6 +98,12 @@ int main(void)
     * Sensor Service和Fault Manager必须在ADC产生数据前清零。
     */
     Sensor_ServiceInit();
+
+    /* I2C2和INA226由CurrentTask启动后初始化；设备缺失不阻止系统启动。 */
+    Current_ServiceInit();
+
+    /* 如果NVM没有有效SOC，SensorTask稍后使用有效电压建立第一次初值。 */
+    Soc_InitEmpty();
 	
     FaultManager_Init();
 
@@ -103,7 +118,23 @@ int main(void)
     */
     SPI1_Init();
     g_spi_flash_id = XM25QH32_ReadID();
+    /*
+     * 先创建故障日志和SOC存储共用的Flash Mutex。
+     * 调度器尚未启动，此时扫描不会发生任务并发，但初始化顺序仍保持一致。
+     */
+    FlashAccess_Init();
+
+    /* 扫描故障日志专用扇区，恢复下一条安全写入位置。 */
     FlashLog_Init();
+
+    /* 扫描SOC双扇区，选出序号最新且CRC/业务范围都有效的记录。 */
+    SocStorage_Init();
+
+    /* 有有效记录就用它覆盖空SOC状态；没有记录则继续等待电压初值。 */
+    if (SocStorage_Load(&restored_soc) != 0U)
+    {
+        Soc_InitFromStored(&restored_soc, 0U);
+    }
 
     /*
      * Flash扫描完成后立即保存本次启动及复位原因。
@@ -133,7 +164,7 @@ int main(void)
 
     /*
     * 创建当前阶段的全部FreeRTOS应用任务：
-    * Health、Sensor、BMS、CAN、FaultLog和Diagnostic。
+    * Health、Sensor、Current、BMS、CAN、FaultLog和Diagnostic。
     *
     * 创建成功只表示任务已经加入FreeRTOS任务列表，
     * 此时调度器尚未启动，任务函数还没有真正开始运行。
@@ -144,7 +175,7 @@ int main(void)
         * 创建失败通常表示FreeRTOS Heap不足，
         * 或传入的任务参数不合法。
         *
-        * 不继续运行裸机调度器，否则会掩盖RTOS启动失败。
+        * 不退回旧裸机调度路径，否则会掩盖RTOS任务创建失败。
         */
         printf("[RTOS] ERROR: task creation failed\r\n");
 

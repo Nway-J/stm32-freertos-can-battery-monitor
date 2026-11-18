@@ -1,13 +1,28 @@
-Build verification: 2026-09-13
-Toolchain: Keil ARMCC 5.06
-Dependency restoration: exact SHA256 manifest verified
+Build verification: 2026-11-18
+Toolchain: Keil ARMCC 5.06 update 7 (build 960)
+Scope: current/INA226, coulomb SOC, automatic SOH, CAN 0x304, display moving average and numeric deadband
+
 ECU-A:
+compiling app_current.c...
+compiling app_sensor.c...
+compiling app_cli.c...
 linking...
-Program Size: Code=28820 RO-data=632 RW-data=400 ZI-data=11320  
+Program Size: Code=39140 RO-data=1008 RW-data=504 ZI-data=11752
 ".\Objects\Project.axf" - 0 Error(s), 0 Warning(s).
-Build Time Elapsed:  00:00:05
+
 ECU-B:
+compiling app_dash.c...
 linking...
-Program Size: Code=7260 RO-data=896 RW-data=72 ZI-data=3624  
+Program Size: Code=7896 RO-data=896 RW-data=72 ZI-data=3648
 ".\Objects\Project.axf" - 0 Error(s), 0 Warning(s).
-Build Time Elapsed:  00:00:04
+
+Host-side checks rebuilt from source:
+- Sensor 16-sample display average and 10mV deadband: PASS
+- Current 8-sample display average and 10mA/10mV deadband: PASS
+- SOC estimator and SOH learning: PASS
+- SOC/SOH 32-byte storage codec: PASS
+- ECU-A CAN protocol packing: PASS
+- TPS22919 load-switch driver: PASS
+- ECU-B 0x304 current/SOC protocol: PASS
+
+Build and unit tests do not replace board validation. The author must still flash both ECUs and verify INA226 direction/calibration, CAN/OLED behavior, SOH full-to-empty learning and watchdog behavior on the target hardware.

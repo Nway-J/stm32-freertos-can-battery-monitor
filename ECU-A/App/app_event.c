@@ -9,7 +9,7 @@
  * - head == tail表示空；
  * - 为区分队列满和队列空，8个数组位置中最多保存7个事件；
  * - 队列满时保留旧事件，丢弃新事件；
- * - 当前实现只用于裸机主循环，不支持中断与主循环并发访问。
+ * - 由BmsTask每10ms调用。
  *
  * 示例流程：
  * Event_Push(EVENT_FAULT) -> Event_Process()
@@ -140,19 +140,3 @@ void Event_Process(void)
     BMS_EventHandle(evt);
 	}
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

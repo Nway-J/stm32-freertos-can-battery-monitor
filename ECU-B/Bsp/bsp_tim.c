@@ -47,16 +47,3 @@ void TIM3_IRQHandler(void)
 		g_sys_tick++;
 	}
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

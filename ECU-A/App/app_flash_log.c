@@ -21,22 +21,17 @@
  * 
  * 并发规则：
  * 1. 调度器启动前不存在任务并发，启动扫描和启动日志直接执行；
- * 2. 调度器运行后，写入、打印和清空操作共用一个静态Mutex；
+ * 2. 调度器运行后，写入、打印和清空操作共用FlashAccess Mutex；
  * 3. Mutex只保护Flash资源，不参与故障判断和保护动作；
  * 4. 所有外部调用者只能使用本文件提供的公共接口。
  */
 
 #include "app_flash_log.h"
-/*
- * Flash日志运行阶段由FaultLogTask和CLI共同访问，
- * 使用FreeRTOS Mutex保证同一时间只有一个访问者。
- */
-#include "FreeRTOS.h"
-#include "task.h"
-#include "semphr.h"
 
 #include <stdio.h>
 
+#include "app_flash_access.h"
+#include "app_soc.h"
 #include "bsp_spi_flash.h"
 #include "can_protocol.h"
 #include "app_fault_manager.h"
@@ -83,88 +78,7 @@ volatile uint32_t g_flash_log_erase_fail_count = 0U;
 volatile FlashLogResetReason_t g_flash_log_reset_reason =
     FLASH_LOG_RESET_UNKNOWN;
 
-/*
- * Flash日志互斥锁使用静态内存。
- *
- * control保存Mutex内部管理信息；
- * handle是后续获取和释放Mutex时使用的句柄。
- */
-static StaticSemaphore_t g_flash_log_mutex_control;
-static SemaphoreHandle_t g_flash_log_mutex_handle = 0;
-
-
-/*
- * 申请Flash日志互斥锁。
- *
- * 调度器启动前：
- * 系统中还没有任务并发，允许直接访问Flash。
- *
- * 调度器运行后：
- * 必须先取得Mutex，避免自动写日志与CLI操作冲突。
- */
-static uint8_t FlashLog_Lock(void)
-{
-    BaseType_t scheduler_state;
-
-    scheduler_state =
-        xTaskGetSchedulerState();
-
-    /*
-     * 启动日志在vTaskStartScheduler()之前写入。
-     * 此时不存在任务并发，不获取Mutex。
-     */
-    if (scheduler_state ==
-        taskSCHEDULER_NOT_STARTED)
-    {
-        return 1U;
-    }
-
-    /*
-     * 正常业务只允许在调度器运行状态访问Flash。
-     */
-    if ((scheduler_state != taskSCHEDULER_RUNNING) ||
-        (g_flash_log_mutex_handle == 0))
-    {
-        return 0U;
-    }
-
-    /*
-     * 如果其他任务正在操作Flash，当前任务进入阻塞，
-     * 等对方释放Mutex后再继续，不使用空循环抢锁。
-     */
-    if (xSemaphoreTake(
-            g_flash_log_mutex_handle,
-            portMAX_DELAY) != pdTRUE)
-    {
-        return 0U;
-    }
-
-    return 1U;
-}
-
-
-/*
- * 释放Flash日志互斥锁。
- */
-static void FlashLog_Unlock(void)
-{
-    /*
-     * 调度器启动前，FlashLog_Lock没有真正取得Mutex，
-     * 因此这里也不执行释放操作。
-     */
-    if (xTaskGetSchedulerState() ==
-        taskSCHEDULER_NOT_STARTED)
-    {
-        return;
-    }
-
-    if (g_flash_log_mutex_handle != 0)
-    {
-        (void)xSemaphoreGive(
-            g_flash_log_mutex_handle);
-    }
-}
-
+/* Mutex由app_flash_access统一管理，SOC NVM与故障日志使用同一把锁。 */
 /*
  * 判断一整条32字节位置是否仍处于擦除状态。
  *
@@ -384,39 +298,6 @@ static uint32_t FlashLog_ReadU32(const uint8_t *record,
 
 
 /*
- * 使用当前项目的简化线性方法从电池电压估算SOC。
- *
- * 3.0V及以下为0%；
- * 4.2V及以上为100%；
- * 中间按照线性比例计算。
- */
-static uint8_t FlashLog_CalculateSoc(uint16_t cell_voltage_mv)
-{
-    uint32_t soc;
-
-    if (cell_voltage_mv <= 3000U)
-    {
-        return 0U;
-    }
-
-    if (cell_voltage_mv >= 4200U)
-    {
-        return 100U;
-    }
-
-    /*
-     * 加600相当于对除以1200的结果进行四舍五入。
-     * 全程使用整数，Flash日志不需要再次进行浮点计算。
-     */
-    soc =
-        (((uint32_t)cell_voltage_mv - 3000U) * 100U + 600U) /
-        1200U;
-
-    return (uint8_t)soc;
-}
-
-
-/*
  * 根据事件发生后仍然存在的活动故障，记录CAN状态。
  *
  * Bus-Off优先级最高；
@@ -541,13 +422,6 @@ void FlashLog_Init(void)
     * 第一次初始化时创建静态Mutex。
     * 再次调用初始化函数时不重复创建。
     */
-    if (g_flash_log_mutex_handle == 0)
-    {
-        g_flash_log_mutex_handle =
-            xSemaphoreCreateMutexStatic(
-                &g_flash_log_mutex_control);
-    }
-
     g_flash_log_next_index = FLASH_LOG_MAX_RECORDS;
     g_flash_log_write_ok_count = 0U;
     g_flash_log_write_fail_count = 0U;
@@ -613,7 +487,6 @@ static uint8_t FlashLog_WriteEventUnlocked(
     uint8_t record[FLASH_LOG_RECORD_SIZE];
     uint8_t verify_record[FLASH_LOG_RECORD_SIZE];
     uint8_t i;
-    uint8_t soc;
     uint16_t record_index;
     uint32_t address;
 
@@ -685,11 +558,12 @@ static uint8_t FlashLog_WriteEventUnlocked(
     record[FLASH_LOG_OFFSET_VALID_FLAGS] =
         event->valid_flags;
 
+    //以高字节在前的顺序写入一个16位数。
     FlashLog_WriteU16(
         record,
         FLASH_LOG_OFFSET_SEQUENCE,
         record_index);
-
+    //以高字节在前的顺序写入一个32位数。
     FlashLog_WriteU32(
         record,
         FLASH_LOG_OFFSET_TIMESTAMP,
@@ -719,22 +593,8 @@ static uint8_t FlashLog_WriteEventUnlocked(
         FLASH_LOG_OFFSET_TEMPERATURE,
         (uint16_t)event->temperature_dC);
 
-    /*
-     * 电压有效时计算SOC；
-     * 电压无效时写0xFF，明确表示SOC不可用。
-     */
-    if ((event->valid_flags &
-         FAULT_EVENT_VALID_VOLTAGE) != 0U)
-    {
-        soc = FlashLog_CalculateSoc(
-            event->cell_voltage_mv);
-    }
-    else
-    {
-        soc = 0xFFU;
-    }
-
-    record[FLASH_LOG_OFFSET_SOC] = soc;
+    /* SOC由FaultEvent在故障边沿发生时捕获，不能在慢速写入时重算。 */
+    record[FLASH_LOG_OFFSET_SOC] = event->soc_percent;
 
     record[FLASH_LOG_OFFSET_BMS_STATE] =
         event->bms_state;
@@ -825,7 +685,7 @@ uint8_t FlashLog_WriteEvent(
 {
     uint8_t result;
 
-    if (FlashLog_Lock() == 0U)
+    if (FlashAccess_Lock() == 0U)
     {
         FlashLog_IncrementSaturated(
             &g_flash_log_write_fail_count);
@@ -836,19 +696,21 @@ uint8_t FlashLog_WriteEvent(
     result =
         FlashLog_WriteEventUnlocked(event);
 
-    FlashLog_Unlock();
+    FlashAccess_Unlock();
 
     return result;
 }
 
 /*
  * 在系统初始化阶段生成一条启动记录。
- * 此时TIM3尚未启动，也没有可信的传感器快照，因此时间和有效标志为0；
+ * 此时TIM3尚未启动，也没有传感器快照，因此时间、电压和温度无效；
+ * 如果刚刚从SOC NVM恢复成功，可以同时保存恢复出的SOC。
  * FlashLog_WriteEvent会把FlashLog_Init检测到的复位原因写入记录。
  */
 uint8_t FlashLog_WriteBootEvent(void)
 {
-    FaultEvent_t event;
+    FaultEvent_t event;         /* 复用统一事件格式构造SYSTEM_BOOT记录。 */
+    SocSnapshot_t soc_snapshot; /* 可能已经由NVM恢复的SOC快照。 */
 
     event.timestamp_ms = 0U;
     event.changed_mask = 0U;
@@ -858,6 +720,14 @@ uint8_t FlashLog_WriteBootEvent(void)
     event.event_type = (uint8_t)FAULT_EVENT_SYSTEM_BOOT;
     event.bms_state = 0U;
     event.valid_flags = 0U;
+    event.soc_percent = 0xFFU;
+
+    if (Soc_GetSnapshot(&soc_snapshot) != 0U)
+    {
+        event.soc_percent = (uint8_t)(
+            (soc_snapshot.soc_centi_percent + 50U) / 100U);
+        event.valid_flags |= FAULT_EVENT_VALID_SOC;
+    }
 
     return FlashLog_WriteEvent(&event);
 }
@@ -871,19 +741,20 @@ uint8_t FlashLog_WriteBootEvent(void)
  */
 static void FlashLog_PrintAllUnlocked(void)
 {
-    uint8_t record[FLASH_LOG_RECORD_SIZE];
-    uint8_t valid_flags;
-    uint8_t event_type;
-    uint8_t soc;
-    uint16_t index;
-    uint16_t sequence;
-    uint16_t changed_mask;
-    uint16_t active_mask;
-    uint16_t voltage_mv;
-    int16_t temperature_dC;
-    int32_t temperature_value;
-    uint32_t timestamp_ms;
-    uint32_t address;
+    uint8_t record[FLASH_LOG_RECORD_SIZE]; /* 当前槽位的原始32字节。 */
+    uint8_t valid_flags;       /* 电压、温度、SOC和注入来源有效位。 */
+    uint8_t event_type;        /* 确认、清除或启动。 */
+    uint8_t soc;               /* 记录中的整数SOC百分比。 */
+    uint8_t soc_valid;         /* 兼容新旧V2记录后的SOC有效结论。 */
+    uint16_t index;            /* 当前扫描槽位0~127。 */
+    uint16_t sequence;         /* 记录内保存的日志序号。 */
+    uint16_t changed_mask;     /* 本事件新确认或新清除的故障位。 */
+    uint16_t active_mask;      /* 事件发生后仍活动的全部故障位。 */
+    uint16_t voltage_mv;       /* 事件现场电池电压，单位mV。 */
+    int16_t temperature_dC;    /* 事件现场温度，单位0.1℃。 */
+    int32_t temperature_value; /* 用32位处理负温度绝对值，避免溢出。 */
+    uint32_t timestamp_ms;     /* 事件发生时间，单位ms。 */
+    uint32_t address;          /* 当前槽位的外部Flash地址。 */
 
     printf("\r\n[LOG V2] Dump begin\r\n");
 
@@ -950,6 +821,15 @@ static void FlashLog_PrintAllUnlocked(void)
 
         soc = record[FLASH_LOG_OFFSET_SOC];
 
+        /*
+         * 新记录用Bit2明确标记SOC；旧V2记录没有该位，但只要电压有效且
+         * 已保存的SOC在0~100范围内，仍按旧格式兼容显示。
+         */
+        soc_valid =
+            (((valid_flags & FAULT_EVENT_VALID_SOC) != 0U) ||
+             (((valid_flags & FAULT_EVENT_VALID_VOLTAGE) != 0U) &&
+              (soc <= 100U))) ? 1U : 0U;
+
         printf("[LOG V2] #%u %s Source=%s Time=%lums Changed=0x%04X Active=0x%04X\r\n",
                (unsigned int)sequence,
                FlashLog_GetEventName(event_type),
@@ -958,10 +838,21 @@ static void FlashLog_PrintAllUnlocked(void)
                (unsigned int)changed_mask,
                (unsigned int)active_mask);
 
-        if ((valid_flags & FAULT_EVENT_VALID_VOLTAGE) != 0U)
+        if (((valid_flags & FAULT_EVENT_VALID_VOLTAGE) != 0U) &&
+            (soc_valid != 0U))
         {
             printf("         Voltage=%umV SOC=%u%%\r\n",
                    (unsigned int)voltage_mv,
+                   (unsigned int)soc);
+        }
+        else if ((valid_flags & FAULT_EVENT_VALID_VOLTAGE) != 0U)
+        {
+            printf("         Voltage=%umV SOC=INVALID\r\n",
+                   (unsigned int)voltage_mv);
+        }
+        else if (soc_valid != 0U)
+        {
+            printf("         Voltage=INVALID SOC=%u%%\r\n",
                    (unsigned int)soc);
         }
         else
@@ -1016,7 +907,7 @@ static void FlashLog_PrintAllUnlocked(void)
  */
 void FlashLog_PrintAll(void)
 {
-    if (FlashLog_Lock() == 0U)
+    if (FlashAccess_Lock() == 0U)
     {
         printf("[LOG V2] Flash mutex unavailable\r\n");
         return;
@@ -1024,7 +915,7 @@ void FlashLog_PrintAll(void)
 
     FlashLog_PrintAllUnlocked();
 
-    FlashLog_Unlock();
+    FlashAccess_Unlock();
 }
 
 
@@ -1087,7 +978,7 @@ uint8_t FlashLog_Clear(void)
 {
     uint8_t result;
 
-    if (FlashLog_Lock() == 0U)
+    if (FlashAccess_Lock() == 0U)
     {
         return 0U;
     }
@@ -1095,7 +986,7 @@ uint8_t FlashLog_Clear(void)
     result =
         FlashLog_ClearUnlocked();
 
-    FlashLog_Unlock();
+    FlashAccess_Unlock();
 
     return result;
 }

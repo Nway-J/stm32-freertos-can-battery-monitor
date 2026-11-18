@@ -11,10 +11,11 @@
  * 当前迁移阶段：
  * 1. HealthTask独立检查关键任务心跳并管理IWDG刷新；
  * 2. SensorTask独立处理ADC/DMA数据并发布传感器快照；
- * 3. BmsTask独立运行故障判断、状态机和状态事件；
- * 4. CanTask独立发送电压、温度和故障状态报文；
- * 5. FaultLogTask独立等待故障事件并写入Flash；
- * 6. DiagnosticTask处理CLI和资源诊断。
+ * 3. CurrentTask独立读取INA226并发布电流快照；
+ * 4. BmsTask独立运行故障判断、状态机和状态事件；
+ * 5. CanTask独立发送电压、温度、故障和电流/功率状态报文；
+ * 6. FaultLogTask独立等待故障事件、写入Flash并处理SOC保存请求；
+ * 7. DiagnosticTask处理CLI和资源诊断。
  */
 
 #ifndef APP_RTOS_H
@@ -41,6 +42,9 @@ extern volatile uint32_t g_rtos_health_run_count;
  * 两者含义不同。
  */
 extern volatile uint32_t g_rtos_sensor_run_count;
+
+/* CurrentTask已经完成的10ms有界业务循环次数。 */
+extern volatile uint32_t g_rtos_current_run_count;
 
 /*
  * BmsTask已经完整运行的累计次数。
@@ -75,6 +79,7 @@ extern volatile uint32_t g_rtos_free_heap_after_create;
  */
 extern volatile uint32_t g_rtos_health_stack_free_words;
 extern volatile uint32_t g_rtos_sensor_stack_free_words;
+extern volatile uint32_t g_rtos_current_stack_free_words;
 extern volatile uint32_t g_rtos_bms_stack_free_words;
 extern volatile uint32_t g_rtos_can_stack_free_words;
 extern volatile uint32_t g_rtos_fault_log_stack_free_words;
@@ -99,4 +104,3 @@ uint8_t AppRTOS_CreateTasks(void);
 
 
 #endif
-

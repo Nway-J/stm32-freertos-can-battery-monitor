@@ -2,9 +2,10 @@
  * 模块：电池监测系统状态机。
  * 状态：INIT、SELF_CHECK、STANDBY、MONITOR、FAULT。
  * 功能：组织初始化、自检、监测、故障报警、恢复请求和本地状态指示。
- * 边界：不控制真实充放电，不模拟充电SOC，也不能切断电池电流。
+ * 执行器边界：只控制TPS22919板载负载开关和报警器，不具备背靠背MOS，
+ * 因此不能独立禁止外部充电，也不等同于完整BMS充放电保护。
  * 数据边界：只读取Sensor Service发布的快照，不直接消费ADC/DMA标志。
- * 
+ *
  * 通信边界：
  * 本模块只产生当前BMS状态和活动故障状态，
  * 不组装CAN应用报文、不管理Alive Counter，也不调用CAN发送驱动。
@@ -23,6 +24,7 @@
 #include "app_flash_log.h"
 #include "app_sensor.h"
 #include "bsp_buzzer.h"
+#include "bsp_load_switch.h"
 #include "app_fault_manager.h"
 #include "app_fault_event.h"
 
@@ -50,6 +52,21 @@ void BMS_SetState(BMS_State_t state)
     // 直接修改全局状态变量
 	 g_bms_state = state; 
 
+     /*
+      * 负载只允许在正常监测状态供电。
+      * INIT、SELF_CHECK、STANDBY和FAULT全部保持关闭。
+      * 所有状态变化都经过本函数，因此执行器策略不会散落在各状态处理函数中。
+      * TPS22919只是板载负载通断执行器，不等于完整充放电MOS保护。
+      */
+     if (state == BMS_MONITOR)
+     {
+         LoadSwitch_Enable();
+     }
+     else
+     {
+         LoadSwitch_Disable();
+     }
+
      //判断新状态是否为故障状态
      if(state == BMS_FAULT)
      {
@@ -74,7 +91,7 @@ BMS_State_t BMS_GetState(void)
 
 
 // 事件处理 — 所有状态切换集中在这里
-// 由Event_Process(调度器20ms周期)调用
+// 由BmsTask每10ms调用Event_Process后间接执行
 // Task只Push事件，不直接调BMS_SetState
 void BMS_EventHandle(Event_t event)
 {
@@ -208,7 +225,7 @@ void BMS_EventHandle(Event_t event)
  * 作用：提交最新传感器快照和自检结果，读取汇总故障掩码，
  * 并在存在关键故障时向状态机事件队列发送FAULT事件。
  * 边界：本函数不直接开启蜂鸣器，也不直接切换BMS状态。
- * 
+ *
  * 从Sensor Service取得数据
             ↓
  *交给Fault Manager判断故障
@@ -219,6 +236,12 @@ void BMS_EventHandle(Event_t event)
  *  保存故障记录      请求状态机进入FAULT
  * FaultEvent_Push     Event_Push
  * (一条完整故障记录)  (一个状态切换命令)
+ *
+ * 函数责任：
+ * FaultManager_UpdateCondition()--处理故障确认/锁存/恢复
+ * FaultManager_UpdateSensor()--判断过压/欠压/过温/快照是否过期
+ * BMS_StateMachine()--获取最新快照
+ * FaultManager_EndEvaluation()--多个故障汇总
  */
 static void BMS_UpdateSensorFaultManager(void)
 {
@@ -501,7 +524,7 @@ static void Task_SelfCheck(void)
  * 模块：待机状态处理。
  * 当前作用：检测PB6启动按键的按下沿，发送EVENT_START。
  * 启动后进入MONITOR，不根据SOC启动充电，也不控制电池通路。
- * 待机期间的基础采样与故障监测将在后续接入。
+ * SensorTask仍持续采样；公共故障评估在进入本状态函数前已经执行。
  */
 static void Task_Standby(void)
 {
@@ -667,9 +690,3 @@ void BMS_StateMachine(void)
      */
     BMS_UpdateLed();
 }
-
-
-
-
-
-

@@ -42,6 +42,8 @@ stateDiagram-v2
 |---|---|---|
 | `help` | 查看支持命令 | 命令列表 |
 | `status` | 测量与状态 | 电压、温度、ADC、时间、快照年龄 |
+| `current` | 电流链路诊断 | 电流、母线电压、分流电压、功率、I2C/INA226错误统计 |
+| `soc` | SOC/SOH诊断 | 剩余电量、积分次数、Flash恢复、SOH学习进度 |
 | `fault` | 故障汇总 | 活动、锁存、关键、恢复就绪、注入标志 |
 | `can stats` | CAN运行统计 | 成功/失败、Bus-Off、恢复次数、ESR |
 | `log` | 输出历史记录 | BOOT、CONFIRMED、CLEARED和快照 |

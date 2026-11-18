@@ -14,23 +14,27 @@
  *
  * HealthTask，优先级5：
  * 启动后先等待150ms，随后每100ms检查一次
- * Sensor、BMS和CAN心跳，并决定是否刷新IWDG。
+ * Sensor、Current、BMS和CAN心跳，并决定是否刷新IWDG。
  *
  * SensorTask，优先级4：
  * 每1ms检查ADC/DMA数据，完成传感器换算，
  * 并发布最新传感器快照。
+ *
+ * CurrentTask，优先级4：
+ * 每10ms读取INA226并发布最新电流快照；
+ * I2C异常时保留最后有效快照并继续有界重试。
  *
  * BmsTask，优先级3：
  * 每10ms读取最新传感器快照，运行故障管理器、
  * BMS状态机和状态事件处理。
  *
  * CanTask，优先级2：
- * 每100ms发送电压和故障状态，每500ms发送温度状态；
+ * 每100ms发送电压、故障和电流状态，每500ms发送温度状态；
  * 故障状态变化时，可以通过任务通知立即发送故障报文。
  *
  * FaultLogTask，优先级1：
- * 阻塞等待FaultEvent Queue中的故障事件，
- * 收到事件后写入外部SPI Flash。
+ * 最多阻塞等待FaultEvent Queue一秒，收到事件后写入外部SPI Flash；
+ * 每次返回后再检查一次SOC持久化请求。
  *
  * DiagnosticTask，优先级1：
  * 每1ms轮询CLI，每1秒更新任务栈高水位和剩余Heap。
@@ -49,7 +53,7 @@
  * ↓                  ↓
  * 发送CAN报文     FaultLogTask写Flash
  *
- * SensorTask、BmsTask和CanTask完成关键工作后，
+ * SensorTask、CurrentTask、BmsTask和CanTask完成各自关键工作后，
  * 分别向Health模块上报心跳。
  * HealthTask周期检查心跳，决定是否刷新IWDG。
  *
@@ -75,8 +79,13 @@
  * 成功发布快照后向Health Monitor上报心跳。
  */
 #include "app_sensor.h"
+#include "app_current.h"
+#include "app_soc.h"
+#include "app_soc_storage.h"
 #include "app_health_monitor.h"
 #include "bsp_tim.h"
+#include "bsp_i2c2.h"
+#include "bsp_ina226.h"
 
 /*
  * DiagnosticTask负责CLI命令解析、串口打印和资源诊断。
@@ -100,6 +109,12 @@
  * 栈高水位数据进行验证。
  */
 #define APP_RTOS_SENSOR_STACK_WORDS       256U
+
+/*
+ * CurrentTask只保存少量测量结构体并执行有界轮询I2C。
+ * 192 words在STM32F103上等于768字节，由高水位诊断继续验证余量。
+ */
+#define APP_RTOS_CURRENT_STACK_WORDS      192U
 
 /*
  * BmsTask负责运行故障管理器、BMS状态机和状态事件。
@@ -167,6 +182,14 @@
     (tskIDLE_PRIORITY + 4U)
 
 /*
+ * 电流和电压/温度都是后续业务的数据源，使用相同优先级4。
+ * 两者同时Ready时由FreeRTOS时间片轮转；I2C驱动有超时，CurrentTask
+ * 不允许永久占住CPU。
+ */
+#define APP_RTOS_CURRENT_PRIORITY         \
+    (tskIDLE_PRIORITY + 4U)
+
+/*
  * BmsTask优先级为3。
  *
  * SensorTask优先级4：
@@ -205,7 +228,7 @@
  * FaultLogTask优先级为1。
  *
  * Flash擦写和串口日志输出耗时较长，
- * 因此它低于Sensor、BMS和CAN任务。
+ * 因此它低于Sensor、Current、BMS和CAN任务。
  * 队列为空时任务保持阻塞，不占用CPU。
  */
 #define APP_RTOS_FAULT_LOG_PRIORITY       \
@@ -219,6 +242,7 @@
  */
 static TaskHandle_t g_health_task_handle = 0;
 static TaskHandle_t g_sensor_task_handle = 0;
+static TaskHandle_t g_current_task_handle = 0;
 static TaskHandle_t g_bms_task_handle = 0;
 static TaskHandle_t g_can_task_handle = 0;
 static TaskHandle_t g_fault_log_task_handle = 0;
@@ -242,6 +266,8 @@ volatile uint32_t g_rtos_health_run_count = 0U;
  * 非static定义便于Keil Watch直接观察。
  */
 volatile uint32_t g_rtos_sensor_run_count = 0U;
+/* CurrentTask每完成一次10ms有界业务循环就增加一次。 */
+volatile uint32_t g_rtos_current_run_count = 0U;
 /*
  * BmsTask每完整执行一轮状态机、事件处理和心跳上报后加1。
  * 供Keil Watch确认BMS任务是否按照10ms周期运行。
@@ -281,6 +307,7 @@ volatile uint32_t g_rtos_free_heap_after_create = 0U;
  */
 volatile uint32_t g_rtos_health_stack_free_words = 0U;
 volatile uint32_t g_rtos_sensor_stack_free_words = 0U;
+volatile uint32_t g_rtos_current_stack_free_words = 0U;
 volatile uint32_t g_rtos_bms_stack_free_words = 0U;
 volatile uint32_t g_rtos_can_stack_free_words = 0U;
 volatile uint32_t g_rtos_fault_log_stack_free_words = 0U;
@@ -318,6 +345,13 @@ static void AppRTOS_UpdateResourceDiagnostics(void)
         g_rtos_sensor_stack_free_words =
             (uint32_t)uxTaskGetStackHighWaterMark(
                 g_sensor_task_handle);
+    }
+
+    if (g_current_task_handle != 0)
+    {
+        g_rtos_current_stack_free_words =
+            (uint32_t)uxTaskGetStackHighWaterMark(
+                g_current_task_handle);
     }
 
     if (g_bms_task_handle != 0)
@@ -366,9 +400,10 @@ static void AppRTOS_UpdateResourceDiagnostics(void)
  */
 static void AppRTOS_SensorTask(void *argument)
 {
-    TickType_t last_wake_time;
-    uint32_t now_ms;
-    uint8_t sample_updated;
+    TickType_t last_wake_time;    /* vTaskDelayUntil维护的1ms绝对周期基准。 */
+    uint32_t now_ms;              /* 本轮提交给Sensor Service的TIM3毫秒时间。 */
+    uint8_t sample_updated;       /* 1=本轮真正消费DMA数据并发布了新快照。 */
+    SensorSample_t sensor_sample; /* 刚发布快照的副本，用于SOC电压初值。 */
 
     (void)argument;
 
@@ -401,6 +436,26 @@ static void AppRTOS_SensorTask(void *argument)
          */
         if (sample_updated != 0U)
         {
+            /*
+             * SOC首次启动只依赖有效电压，不应依赖INA226是否在线。
+             *
+             * 原实现把电压初值建立放在CurrentTask的“电流读取成功”
+             * 分支中。这样INA226初始化失败时SOC一直无效，进一步导致
+             * 当时旧版0x301电压/状态/SOC报文也会被停止发送。
+             *
+             * SensorTask刚刚发布了新快照，此处读取到的是完整的新数据。
+             * 如果NVM已经恢复SOC，本函数不会覆盖现有SOC；如果尚无SOC，
+             * 则用当前电压建立初值。电流积分仍只由CurrentTask负责。
+             */
+            if ((Sensor_GetLatest(&sensor_sample) != 0U) &&
+                (sensor_sample.voltage_valid != 0U))
+            {
+                (void)Soc_TryInitializeFromVoltage(
+                    (uint16_t)(sensor_sample.cell_voltage_v *
+                               1000.0f + 0.5f),
+                    sensor_sample.timestamp_ms);
+            }
+
             HealthMonitor_Report(
                 HEALTH_SOURCE_SENSOR);
         }
@@ -417,6 +472,173 @@ static void AppRTOS_SensorTask(void *argument)
         vTaskDelayUntil(
             &last_wake_time,
             pdMS_TO_TICKS(1U));
+    }
+}
+
+
+/*
+ * 独立电流采样任务。
+ *
+ * 每10ms读取INA226最近完成的寄存器结果。I2C或器件异常时不覆盖最后
+ * 有效快照；初始化失败每100ms重试一次，其他任务和调度器继续运行。
+ */
+static void AppRTOS_CurrentTask(void *argument)
+{
+    TickType_t last_wake_time;       /* vTaskDelayUntil维护的10ms周期基准。 */
+    TickType_t cycle_start;          /* 本轮任务开始时的FreeRTOS Tick。 */
+    TickType_t cycle_end;            /* 本轮业务返回时的FreeRTOS Tick。 */
+    uint32_t now_ms;                 /* TIM3毫秒时间，用于重试期限判断。 */
+    uint32_t next_init_attempt_ms;   /* INA226初始化失败后下次重试时间。 */
+    uint8_t ina_ready;               /* 1=ID、配置和校准寄存器均验证通过。 */
+    uint8_t read_fail_streak;        /* 连续读取失败数；3次后重新初始化。 */
+    INA226_Status_t ina_status;      /* 本次初始化或读取的器件层结果。 */
+    INA226_Measurement_t measurement;/* 同一轮读取的电流/电压/功率。 */
+    INA226_Diagnostics_t ina_diagnostics; /* 本次底层I2C失败类别。 */
+    uint32_t measurement_time_ms;    /* 成功测量发布快照所用时间戳。 */
+    SensorSample_t sensor_sample;    /* 与本轮电流一起提交SOH的电压快照。 */
+    uint16_t cell_mv;                /* 通过有效性检查后的电池毫伏值。 */
+    uint8_t voltage_available;       /* 1=电压字段有效且快照年龄不超过100ms。 */
+
+    (void)argument;
+
+    /* I2C2和INA226只由本任务使用，在任务上下文开始时初始化。 */
+    BSP_I2C2_Init();
+    INA226_ResetDiagnostics();
+    last_wake_time = xTaskGetTickCount();
+    next_init_attempt_ms = 0U;
+    ina_ready = 0U;
+    read_fail_streak = 0U;
+
+    for (;;)
+    {
+        /* 记录整轮耗时，用于判断是否超过10ms任务预算。 */
+        cycle_start = xTaskGetTickCount();
+        now_ms = GetTick();
+
+        /* 未就绪时只按100ms节奏尝试初始化，不在10ms循环中连续猛试。 */
+        if (ina_ready == 0U)
+        {
+            if ((int32_t)(now_ms - next_init_attempt_ms) >= 0)
+            {
+                /* 初始化包含ID、配置和校准寄存器写入及回读验证。 */
+                ina_status = INA226_Init();
+                INA226_GetDiagnostics(&ina_diagnostics);
+
+                if (ina_status == INA226_STATUS_OK)
+                {
+                    ina_ready = 1U;
+                    read_fail_streak = 0U;
+                }
+                else
+                {
+                    Current_ServiceRecordInitFailure(
+                        (uint8_t)ina_status,
+                        ina_diagnostics.last_i2c_status);
+
+                    /* 总线卡住、超时或硬件错误时尝试9脉冲总线恢复。 */
+                    if ((ina_diagnostics.last_i2c_status ==
+                         (uint8_t)I2C2_STATUS_TIMEOUT) ||
+                        (ina_diagnostics.last_i2c_status ==
+                         (uint8_t)I2C2_STATUS_BUS_BUSY) ||
+                        (ina_diagnostics.last_i2c_status ==
+                         (uint8_t)I2C2_STATUS_BUS_ERROR))
+                    {
+                        (void)BSP_I2C2_RecoverBus();
+                    }
+
+                    /* 器件缺失时也不阻塞系统，100ms后再尝试。 */
+                    next_init_attempt_ms = now_ms + 100U;
+                }
+            }
+        }
+        else
+        {
+            /* 一次调用取得同一轮的分流电压、母线电压、电流和功率。 */
+            ina_status = INA226_ReadMeasurement(&measurement);
+            INA226_GetDiagnostics(&ina_diagnostics);
+
+            if (ina_status == INA226_STATUS_OK)
+            {
+                read_fail_streak = 0U;
+                measurement_time_ms = GetTick();
+                /* 先发布完整电流快照，再把同一电流交给SOC积分。 */
+                Current_ServicePublish(
+                    measurement.current_uA,
+                    measurement.bus_voltage_uV,
+                    measurement.shunt_voltage_nV,
+                    measurement.power_uW,
+                    measurement_time_ms);
+
+                /*
+                 * SOH必须同时看到电压和电流。这里只复制Sensor
+                 * 快照，不重新读ADC；过期电压不参与满充或截止判断。
+                 */
+                cell_mv = 0U;
+                voltage_available = 0U;
+                if ((Sensor_GetLatest(&sensor_sample) != 0U) &&
+                    (sensor_sample.voltage_valid != 0U) &&
+                    (Sensor_IsFresh(&sensor_sample,
+                                    measurement_time_ms,
+                                    100U) != 0U))
+                {
+                    cell_mv = (uint16_t)(sensor_sample.cell_voltage_v *
+                                         1000.0f + 0.5f);
+                    voltage_available = 1U;
+                }
+
+                Soc_UpdateCurrent(measurement.current_uA,
+                                  cell_mv,
+                                  voltage_available,
+                                  measurement_time_ms);
+            }
+            else
+            {
+                if (read_fail_streak < 0xFFU)
+                {
+                    read_fail_streak++;
+                }
+
+                Current_ServiceRecordReadFailure(
+                    (uint8_t)ina_status,
+                    ina_diagnostics.last_i2c_status);
+
+                if ((ina_diagnostics.last_i2c_status ==
+                     (uint8_t)I2C2_STATUS_TIMEOUT) ||
+                    (ina_diagnostics.last_i2c_status ==
+                     (uint8_t)I2C2_STATUS_BUS_BUSY) ||
+                    (ina_diagnostics.last_i2c_status ==
+                     (uint8_t)I2C2_STATUS_BUS_ERROR))
+                {
+                    (void)BSP_I2C2_RecoverBus();
+                }
+
+                /* 连续失败后重新走ID、配置和校准检查，不在高频路径中死循环。 */
+                if (read_fail_streak >= 3U)
+                {
+                    ina_ready = 0U;
+                    next_init_attempt_ms = now_ms + 100U;
+                    read_fail_streak = 0U;
+                }
+            }
+        }
+
+        cycle_end = xTaskGetTickCount();
+        /* 整轮达到或超过10ms，说明已经侵占下一周期预算。 */
+        if ((TickType_t)(cycle_end - cycle_start) >= pdMS_TO_TICKS(10U))
+        {
+            Current_ServiceRecordOverrun();
+        }
+
+        /*
+         * 心跳表示任务完成了有界流程，不表示INA226数据一定有效。
+         * 数据有效性由快照时间戳和错误统计独立表达。
+         */
+        HealthMonitor_Report(HEALTH_SOURCE_CURRENT);
+        /* 证明任务路径返回；它与“发布了有效测量”不是同一含义。 */
+        g_rtos_current_run_count++;
+
+        /* 使用绝对周期基准，避免相对延时造成长期周期漂移。 */
+        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(10U));
     }
 }
 
@@ -483,6 +705,8 @@ static void AppRTOS_BmsTask(void *argument)
         *
         * 这里只发送通知，不直接发送CAN，
         * 从而保持CanTask是CAN硬件的唯一使用者。
+        *
+        * 如果本轮故障结果与上一轮不同，就通知CAN任务尽快发送新的故障状态
         */
         if (g_fault_code != previous_fault_mask)
         {
@@ -535,11 +759,11 @@ static void AppRTOS_BmsTask(void *argument)
  */
 static void AppRTOS_CanTask(void *argument)
 {
-    TickType_t next_periodic_time;
-    TickType_t now;
-    TickType_t wait_ticks;
-    uint32_t notify_count;
-    uint8_t temperature_cycle = 0U;
+    TickType_t next_periodic_time; //下次周期发送的时间点
+    TickType_t now; //当前时间
+    TickType_t wait_ticks;  //最多等待多久
+    uint32_t notify_count;  //是否收到故障变化通知
+    uint8_t temperature_cycle = 0U; //计算什么时候发送温度报文
 
     (void)argument;
 
@@ -579,7 +803,7 @@ static void AppRTOS_CanTask(void *argument)
          */
         notify_count =
             ulTaskNotifyTake(
-                pdTRUE,
+                pdTRUE, //成功取得通知后，将 Notification Value 清零。
                 wait_ticks);
 
         /*
@@ -589,7 +813,7 @@ static void AppRTOS_CanTask(void *argument)
         if (notify_count != 0U)
         {
             AppCAN_SendFaultStatus();
-            g_rtos_can_urgent_send_count++;
+            g_rtos_can_urgent_send_count++;//CanTask因故障状态变化而执行紧急发送的次数
         }
 
         now = xTaskGetTickCount();
@@ -600,15 +824,16 @@ static void AppRTOS_CanTask(void *argument)
          */
         if ((int32_t)(now - next_periodic_time) >= 0)
         {
-            AppCAN_SendVoltageStatus();
-            AppCAN_SendFaultStatus();
+            AppCAN_SendVoltageStatus(); //将电压数据换算后发送
+            AppCAN_SendFaultStatus(); //活动故障掩码、Alive Counter和CRC8一起组装成完整故障报文发送
+            AppCAN_SendCurrentStatus(); //发送INA226电流和功率快照
 
-            temperature_cycle++;
+            temperature_cycle++; //计算什么时候发送温度报文
 
-            if (temperature_cycle >= 5U)
+            if (temperature_cycle >= 5U)  //温度500ms发一次
             {
                 temperature_cycle = 0U;
-                AppCAN_SendTemperatureStatus();
+                AppCAN_SendTemperatureStatus();//发送当前有效温度状态
             }
             /*
             * 只有本轮周期CAN处理全部返回后，才报告CanTask心跳。
@@ -638,9 +863,9 @@ static void AppRTOS_CanTask(void *argument)
  * BmsTask产生的FaultEvent Queue。
  *
  * 执行方式：
- * 队列为空时阻塞，不占用CPU；
+ * 队列为空时最多阻塞1秒，不占用CPU；
  * 队列出现事件时由FreeRTOS自动唤醒；
- * 每次按先入先出顺序处理一条事件。
+ * 每次按先入先出顺序处理一条事件，随后检查一次SOC保存请求。
  *
  * 本任务不判断故障、不修改BMS状态，
  * 也不直接控制蜂鸣器和CAN。
@@ -660,7 +885,7 @@ FreeRTOS唤醒FaultLogTask
    ↓
 写入、回读校验、释放Mutex
    ↓
-再次等待下一条事件
+检查SOC保存请求后，再次等待下一条事件
  */
 static void AppRTOS_FaultLogTask(void *argument)
 {
@@ -669,18 +894,19 @@ static void AppRTOS_FaultLogTask(void *argument)
     for (;;)
     {
         /*
-         * portMAX_DELAY表示队列为空时一直阻塞。
-         *
-         * BmsTask成功写入一条FaultEvent_t后，
-         * FreeRTOS会自动把本任务从Blocked状态唤醒。
+         * 最多等待1秒故障事件。即使没有事件也会周期醒来，
+         * 处理CurrentTask在RAM中提出的SOC掉电保存请求。
          */
-        FaultEvent_ProcessOne(
-            portMAX_DELAY);
+        if (FaultEvent_ProcessOne(
+                pdMS_TO_TICKS(1000U)) != 0U)
+        {
+            g_rtos_fault_log_processed_count++;
+        }
 
         /*
-         * ProcessOne返回时，说明已经从队列中取得并处理了一条事件。
+         * SOC写入也只在本低优先级任务执行，CurrentTask只设置RAM请求。
          */
-        g_rtos_fault_log_processed_count++;
+        (void)SocStorage_ProcessPending(GetTick());
     }
 }
 
@@ -688,7 +914,7 @@ static void AppRTOS_FaultLogTask(void *argument)
  * 独立系统健康监控任务。
  *
  * 模块职责：
- * 1. 每100ms检查Sensor、BMS和CAN任务的心跳；
+ * 1. 每100ms检查Sensor、Current、BMS和CAN任务的心跳；
  * 2. 心跳完整时刷新独立看门狗IWDG；
  * 3. 心跳持续缺失时停止喂狗，由IWDG复位系统。
  *
@@ -831,10 +1057,11 @@ static void AppRTOS_DiagnosticTask(void *argument)
  * 创建顺序：
  * 1. HealthTask：检查关键任务心跳并决定是否刷新IWDG；
  * 2. SensorTask：处理ADC/DMA数据并发布传感器快照；
- * 3. BmsTask：运行故障判断、状态机和状态事件；
- * 4. CanTask：统一发送周期报文和紧急故障报文；
- * 5. FaultLogTask：阻塞等待故障事件并写入Flash；
- * 6. DiagnosticTask：处理CLI和资源诊断。
+ * 3. CurrentTask：读取INA226并发布电流快照；
+ * 4. BmsTask：运行故障判断、状态机和状态事件；
+ * 5. CanTask：统一发送周期报文和紧急故障报文；
+ * 6. FaultLogTask：阻塞等待故障事件并写入Flash；
+ * 7. DiagnosticTask：处理CLI和资源诊断。
  *
  * 创建顺序不等于任务运行顺序。
  * 调度器启动后，FreeRTOS根据任务优先级选择任务运行。
@@ -847,6 +1074,7 @@ uint8_t AppRTOS_CreateTasks(void)
 
     g_health_task_handle = 0;
     g_sensor_task_handle = 0;
+    g_current_task_handle = 0;
     g_bms_task_handle = 0;
     g_can_task_handle = 0;
     g_fault_log_task_handle = 0;
@@ -858,6 +1086,7 @@ uint8_t AppRTOS_CreateTasks(void)
     //HealthTask历史最少剩余多少栈
     g_rtos_health_stack_free_words = 0U;
     g_rtos_sensor_stack_free_words = 0U;
+    g_rtos_current_stack_free_words = 0U;
     g_rtos_bms_stack_free_words = 0U;
     g_rtos_can_stack_free_words = 0U;
     g_rtos_fault_log_stack_free_words = 0U;
@@ -894,6 +1123,20 @@ uint8_t AppRTOS_CreateTasks(void)
         0,
         APP_RTOS_SENSOR_PRIORITY,
         &g_sensor_task_handle);
+
+    if (create_result != pdPASS)
+    {
+        return 0U;
+    }
+
+    /* CurrentTask与SensorTask同属测量源。 */
+    create_result = xTaskCreate(
+        AppRTOS_CurrentTask,
+        "Current",
+        APP_RTOS_CURRENT_STACK_WORDS,
+        0,
+        APP_RTOS_CURRENT_PRIORITY,
+        &g_current_task_handle);
 
     if (create_result != pdPASS)
     {

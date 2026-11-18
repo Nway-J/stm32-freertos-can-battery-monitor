@@ -50,7 +50,7 @@ typedef enum
 
 
 void Event_Init(void);						//初始化
-void Event_Push(Event_t event);		//压入事件到尾部
+void Event_Push(Event_t event);		        //压入事件到尾部
 Event_t Event_Pop(void);					//从队列头部取出事件
 void Event_Process(void);					//处理队列中所有待处理事件
 uint8_t Event_Available(void);		//判断队列是否空

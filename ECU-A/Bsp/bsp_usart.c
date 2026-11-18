@@ -234,5 +234,3 @@ int fputc(int ch, FILE *f)
     USART1_SendByte((uint8_t)ch);
     return ch;
 }
-
-

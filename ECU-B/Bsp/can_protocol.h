@@ -4,9 +4,18 @@
  *
  * 0x301测量状态报文布局：
  * data[0]~data[1] = 电池电压，单位mV，高字节在前；
- * data[2] = SOC；data[3] = 监测状态；
+ * data[2] = SOH整数百分比，0xFF表示尚无有效结果；
+ * data[3] = 监测状态；
  * data[4]低四位 = Alive Counter（0~15循环）；高四位保留；
  * data[5]~data[6] = 保留，发送时固定清零；
+ * data[7] = Byte0~Byte6的CRC8校验值。
+ *
+ * 0x304电流状态报文布局：
+ * data[0]~data[1] = 有符号电流，单位mA，高字节在前；
+ * data[2]~data[3] = 有符号功率，单位mW，高字节在前；
+ * data[4]低四位 = Alive Counter（0~15循环）；
+ * data[5] = SOC整数百分比，0xFF表示尚无有效值；
+ * data[6] = 保留，发送时固定清零；
  * data[7] = Byte0~Byte6的CRC8校验值。
  *
  * 0x302温度状态报文布局：
@@ -33,6 +42,7 @@
 #define CAN_ID_BMS_VOLTAGE    0x301
 #define CAN_ID_BMS_TEMP       0x302
 #define CAN_ID_BMS_FAULT      0x303
+#define CAN_ID_BMS_CURRENT    0x304
 #define CAN_ID_CTRL_CMD       0x100
 
 // 0x303活动故障掩码定义，ECU-B使用这些位解释故障名称。
@@ -56,6 +66,9 @@ typedef struct
 #define CHG_STATE_DISCHARGE  1
 #define CHG_STATE_CHARGE     2
 
+/* ECU-A处于监测状态，不表示已经具备充电或放电执行能力。 */
+#define CAN_STATUS_MONITOR   3U
+
 #define CAN_301_ALIVE_MASK   0x0FU
 
 //温度报文Alive Counter同样使用低四位，取值范围为0～15。
@@ -63,6 +76,8 @@ typedef struct
 
 // 故障报文拥有独立的四位Alive Counter，取值范围为0～15。
 #define CAN_303_ALIVE_MASK   0x0FU
+
+#define CAN_304_ALIVE_MASK   0x0FU
 
 /*
  * BMS_CalculateCRC8 — 计算应用层CRC8。
@@ -134,7 +149,7 @@ static inline uint8_t BMS_CalculateCRC8(
 // 0x301电压状态报文打包
 static inline void BMS_PackVoltage(CAN_Frame_t *f,
                                    uint16_t mv,
-                                   uint8_t soc,
+                                   uint8_t soh,
                                    uint8_t chg_state,
                                    uint8_t alive_counter)
 {
@@ -144,7 +159,7 @@ static inline void BMS_PackVoltage(CAN_Frame_t *f,
     f->data[0] = (mv >> 8) & 0xFF; 
     f->data[1] = mv & 0xFF;
 
-    f->data[2] = soc; 
+    f->data[2] = soh;
     f->data[3] = chg_state;
 
     f->data[4] = alive_counter & CAN_301_ALIVE_MASK;
@@ -162,6 +177,11 @@ static inline void BMS_PackVoltage(CAN_Frame_t *f,
     */
     f->data[7] =
         BMS_CalculateCRC8(f->data, 7U);
+}
+
+static inline uint8_t BMS_UnpackVoltageSoh(const CAN_Frame_t *f)
+{
+    return f->data[2];
 }
 
 // 0x302温度状态报文打包
@@ -288,6 +308,66 @@ static inline uint16_t BMS_UnpackFault(const CAN_Frame_t *f)
 {
     return (uint16_t)(((uint16_t)f->data[0] << 8) |
                       (uint16_t)f->data[1]);
+}
+
+static inline int16_t BMS_SaturateToI16(int32_t value)
+{
+    if (value > 32767L)
+    {
+        return (int16_t)32767;
+    }
+    if (value < -32768L)
+    {
+        return (int16_t)-32768;
+    }
+    return (int16_t)value;
+}
+
+static inline void BMS_PackCurrent(CAN_Frame_t *f,
+                                   int32_t current_ma,
+                                   int32_t power_mw,
+                                   uint8_t soc,
+                                   uint8_t alive_counter)
+{
+    int16_t current_i16 = BMS_SaturateToI16(current_ma);
+    int16_t power_i16 = BMS_SaturateToI16(power_mw);
+    uint16_t current_raw = (uint16_t)current_i16;
+    uint16_t power_raw = (uint16_t)power_i16;
+
+    f->id = CAN_ID_BMS_CURRENT;
+    f->dlc = 8U;
+    f->data[0] = (uint8_t)(current_raw >> 8U);
+    f->data[1] = (uint8_t)(current_raw & 0x00FFU);
+    f->data[2] = (uint8_t)(power_raw >> 8U);
+    f->data[3] = (uint8_t)(power_raw & 0x00FFU);
+    f->data[4] = (uint8_t)(alive_counter & CAN_304_ALIVE_MASK);
+    f->data[5] = soc;
+    f->data[6] = 0U;
+    f->data[7] = BMS_CalculateCRC8(f->data, 7U);
+}
+
+static inline int16_t BMS_UnpackCurrentMa(const CAN_Frame_t *f)
+{
+    uint16_t raw = (uint16_t)(((uint16_t)f->data[0] << 8U) |
+                              (uint16_t)f->data[1]);
+    return (int16_t)raw;
+}
+
+static inline int16_t BMS_UnpackPowerMw(const CAN_Frame_t *f)
+{
+    uint16_t raw = (uint16_t)(((uint16_t)f->data[2] << 8U) |
+                              (uint16_t)f->data[3]);
+    return (int16_t)raw;
+}
+
+static inline uint8_t BMS_Unpack304Alive(const CAN_Frame_t *f)
+{
+    return (uint8_t)(f->data[4] & CAN_304_ALIVE_MASK);
+}
+
+static inline uint8_t BMS_UnpackCurrentSoc(const CAN_Frame_t *f)
+{
+    return f->data[5];
 }
 
 #endif

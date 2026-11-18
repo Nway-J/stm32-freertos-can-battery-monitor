@@ -1,9 +1,9 @@
 #include "bsp_i2c.h"
 #include "stm32f10x.h"
 
-/* PA4作为SCL，PA3作为SDA。 */
-#define I2C_SCL_PIN        4U
-#define I2C_SDA_PIN        3U
+/* PB6作为SCL，PB7作为SDA。 */
+#define I2C_SCL_PIN        6U
+#define I2C_SDA_PIN        7U
 
 /* 简单软件延时，用于控制I2C时序。 */
 static void I2C1_Delay(void)
@@ -19,31 +19,31 @@ static void I2C1_Delay(void)
 /* SCL拉高：开漏模式下实际为释放总线。 */
 static void I2C1_SCL_High(void)
 {
-    GPIOA->BSRR = (1U << I2C_SCL_PIN);
+    GPIOB->BSRR = (1U << I2C_SCL_PIN);
 }
 
 /* SCL拉低。 */
 static void I2C1_SCL_Low(void)
 {
-    GPIOA->BRR = (1U << I2C_SCL_PIN);
+    GPIOB->BRR = (1U << I2C_SCL_PIN);
 }
 
 /* SDA拉高：开漏模式下实际为释放总线。 */
 static void I2C1_SDA_High(void)
 {
-    GPIOA->BSRR = (1U << I2C_SDA_PIN);
+    GPIOB->BSRR = (1U << I2C_SDA_PIN);
 }
 
 /* SDA拉低。 */
 static void I2C1_SDA_Low(void)
 {
-    GPIOA->BRR = (1U << I2C_SDA_PIN);
+    GPIOB->BRR = (1U << I2C_SDA_PIN);
 }
 
 /* 读取SDA当前实际电平。 */
 static uint8_t I2C1_ReadSDA(void)
 {
-    if((GPIOA->IDR & (1U << I2C_SDA_PIN)) != 0U)
+    if((GPIOB->IDR & (1U << I2C_SDA_PIN)) != 0U)
     {
         return 1U;
     }
@@ -53,16 +53,16 @@ static uint8_t I2C1_ReadSDA(void)
 
 void I2C1_Init(void)
 {
-    /* 使能GPIOA时钟。 */
-    RCC->APB2ENR |= (1U << 2);
+    /* 使能GPIOB时钟。 */
+    RCC->APB2ENR |= (1U << 3);
 
-    /* PA4配置为50MHz通用开漏输出。 */
-    GPIOA->CRL &= ~(0xFU << 16);
-    GPIOA->CRL |=  (0x7U << 16);
+    /* PB6配置为50MHz通用开漏输出。 */
+    GPIOB->CRL &= ~(0xFU << 24);
+    GPIOB->CRL |=  (0x7U << 24);
 
-    /* PA3配置为50MHz通用开漏输出。 */
-    GPIOA->CRL &= ~(0xFU << 12);
-    GPIOA->CRL |=  (0x7U << 12);
+    /* PB7配置为50MHz通用开漏输出。 */
+    GPIOB->CRL &= ~(0xFU << 28);
+    GPIOB->CRL |=  (0x7U << 28);
 
     /* I2C空闲状态：SCL和SDA均为高电平。 */
     I2C1_SCL_High();

@@ -16,16 +16,3 @@ void LED_Init(void)
 #define DASH_LED_ON()   GPIOC->ODR &= ~(1 << 13)
 #define DASH_LED_OFF()  GPIOC->ODR |=  (1 << 13)
 #define DASH_LED_Toggle() GPIOC->ODR ^= (1 << 13)
-
-
-
-
-
-
-
-
-
-
-
-
-

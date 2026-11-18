@@ -24,5 +24,3 @@ uint8_t KEY_Read(uint8_t key_id);
 #define KEY_FAULT_RESET 1
 
 #endif
-
-

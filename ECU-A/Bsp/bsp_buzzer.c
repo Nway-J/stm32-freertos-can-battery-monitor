@@ -78,4 +78,3 @@ void BUZZER_Off(void)
     // 将TIM1_CH1设置为恒高电平，使蜂鸣器停止振动。
     TIM1->CCR1 = BUZZER_PWM_OFF;
 }
-

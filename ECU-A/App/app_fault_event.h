@@ -16,8 +16,7 @@
  *    - BMS状态机状态
  *    - 传感器数据有效性
  *
- * 3. 为日志、USART诊断、CAN上传等后续消费者
- *    提供统一的故障事件数据来源。
+ * 3. 为Flash日志提供按顺序保存的历史事件数据来源。
  *
  * 补充说明：
  * FaultEvent_t也被启动日志复用，但SYSTEM_BOOT不会进入本模块的RAM队列；
@@ -45,7 +44,7 @@
  *          ↓
  *     RAM事件队列
  *          ↓
- *     日志 / CAN / USART 等消费者
+ *     FaultLog任务 / USART写入结果诊断
  *
  * 并发模型：
  * 当前裸机版本按单生产者、单消费者场景设计。
@@ -76,6 +75,9 @@
 // valid_flags的Bit1：事件中的温度有效。 
 #define FAULT_EVENT_VALID_TEMPERATURE    ((uint8_t)0x02U) 
 
+// valid_flags的Bit2：事件中保存了故障发生瞬间的库仑积分SOC。
+#define FAULT_EVENT_VALID_SOC            ((uint8_t)0x04U)
+
 // valid_flags的Bit7：本次新确认事件来自CLI测试注入。 
 #define FAULT_EVENT_FLAG_INJECTED         ((uint8_t)0x80U) 
  
@@ -102,7 +104,8 @@ typedef struct
     /* 使用明确的1字节存储，避免不同编译器改变Flash记录布局。 */ 
     uint8_t event_type;  // 1=新确认，2=新清除，3=系统启动
     uint8_t bms_state;  //BMS状态机状态，取值范围0~255
-    uint8_t valid_flags; //Bit0=电压有效，Bit1=温度有效，Bit7=测试注入
+    uint8_t valid_flags; //Bit0=电压，Bit1=温度，Bit2=SOC，Bit7=测试注入
+    uint8_t soc_percent; // 故障边沿发生瞬间的整数SOC%；无效时为0xFF
 } FaultEvent_t; 
  
 /* 
@@ -157,7 +160,7 @@ uint8_t FaultEvent_Pop(
  * 旧调度器传0，不阻塞；
  * 后续FaultLogTask传portMAX_DELAY，阻塞等待事件。
  */
-void FaultEvent_ProcessOne(
+uint8_t FaultEvent_ProcessOne(
     TickType_t wait_ticks);
  
 #endif 

@@ -34,4 +34,3 @@ extern volatile uint32_t g_usart1_rx_hw_error_count;
 extern volatile uint32_t g_usart1_rx_buffer_overflow_count;
 
 #endif
-

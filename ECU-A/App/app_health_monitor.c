@@ -10,7 +10,7 @@
  *       ↓
  * 每100ms调用HealthMonitor_Run()
  *       ↓
- * 检查本窗口是否收齐Sensor、BMS和CAN心跳
+ * 检查本窗口是否收齐Sensor、Current、BMS和CAN心跳
  *       ↓
  * 收齐：刷新IWDG
  * 缺失：不刷新IWDG
@@ -49,9 +49,9 @@
 #define HEALTH_IWDG_RELOAD_VALUE       ((uint32_t)2499U)
 
 /* IWDG关键字。 */
-#define HEALTH_IWDG_KEY_WRITE_ENABLE   ((uint32_t)0x5555U)
-#define HEALTH_IWDG_KEY_RELOAD         ((uint32_t)0xAAAAU)
-#define HEALTH_IWDG_KEY_START          ((uint32_t)0xCCCCU)
+#define HEALTH_IWDG_KEY_WRITE_ENABLE   ((uint32_t)0x5555U)// 使能IWDG寄存器写访问
+#define HEALTH_IWDG_KEY_RELOAD         ((uint32_t)0xAAAAU)// IWDG重装载计数值，喂狗
+#define HEALTH_IWDG_KEY_START          ((uint32_t)0xCCCCU)// 启动独立看门狗IWDG
 
 
 volatile uint8_t g_health_seen_mask = 0U; // 记录已见的心跳位
@@ -173,7 +173,7 @@ void HealthMonitor_Run(void)
 
     /*
     * 按位与以后仍等于完整必需掩码，
-    * 说明Sensor、BMS和CAN三个关键任务的心跳都已出现。
+    * 说明Sensor、Current、BMS和CAN四个关键任务的心跳都已出现。
     */
     if ((window_mask & HEALTH_REQUIRED_MASK) ==
         HEALTH_REQUIRED_MASK)

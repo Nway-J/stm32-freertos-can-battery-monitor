@@ -164,5 +164,3 @@ void USB_LP_CAN1_RX0_IRQHandler(void)
     CAN1->RF0R &= ~(1 << 3);
     CAN1->RF0R &= ~(1 << 4);
 }
-
-

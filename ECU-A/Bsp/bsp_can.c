@@ -463,5 +463,3 @@ uint8_t CAN1_Receive(CAN_Frame_t *frame)
 
     return 1;
 }
-
-

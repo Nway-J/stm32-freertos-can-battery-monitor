@@ -1,35 +1,65 @@
 /*
- * 模块：统一故障生命周期管理器。
- * 作用：让每种故障独立经历CLEAR、PENDING、CONFIRMED和RECOVERY_PENDING，
- *       并生成活动、锁存、关键、恢复就绪以及新确认/新清除掩码。
- * 机制：确认时间用于过滤瞬态，恢复时间用于过滤恢复抖动，人工清除不能
- *       绕过恢复条件。全部计时使用无符号时间差，兼容32位Tick回绕。
- * 边界：本模块只管理故障事实，不执行蜂鸣器、LED、CAN、Flash或状态切换。
- * 测试：CLI可通过受限注入掩码强制传感器类故障条件成立；
- *       注入不修改ADC和Sensor快照，复位后自动撤销。
+ * 文件名称：app_fault_manager.c
+ * 模块名称：统一故障生命周期管理器
  *
+ * 一、这个模块解决什么问题
+ * ------------------------------------------------------------
+ * ADC只能给出“这一刻测到多少伏、多少摄氏度”。如果直接用一次采样结果
+ * 决定故障，电气噪声或阈值附近的轻微波动就会导致故障反复出现和消失。
  *
- TIM3每1ms触发ADC
-        ↓
-ADC + DMA产生双通道数据
-        ↓
-Sensor Service发布最新快照
-        ↓
-BMS状态机每10ms运行
-        ↓
-BMS_UpdateSensorFaultManager()
-        ↓
-FaultManager_UpdateSensor()
-        ↓
-生成各故障的触发条件和恢复条件
-        ↓
-FaultManager_UpdateCondition()
-        ↓
-更新每种故障的生命周期
-        ↓
-FaultManager_EndEvaluation()
-        ↓
-生成active、latched、critical等汇总掩码
+ * 本模块把一次测量结果转换成具有时间确认、锁存和恢复规则的故障状态：
+ *
+ *   正常(CLEAR)
+ *       ↓ 条件异常
+ *   等待确认(PENDING)
+ *       ↓ 异常连续达到confirm_ms
+ *   已确认(CONFIRMED)
+ *       ↓ 数值进入恢复范围
+ *   等待恢复稳定(RECOVERY_PENDING)
+ *       ↓ 稳定达到recovery_confirm_ms
+ *   自动清除，或者等待人工按键后清除
+ *
+ * 二、文件内部的三层结构
+ * ------------------------------------------------------------
+ * 1. g_fault_config[]：保存每种故障不变的规则，例如确认时间和故障等级；
+ * 2. FaultManager_UpdateCondition()：所有故障共用的一套生命周期状态机；
+ * 3. FaultManager_UpdateSensor()：把电压、温度等物理量转换成0/1条件，
+ *    再交给通用生命周期状态机处理。
+ *
+ * 三、本模块输出什么
+ * ------------------------------------------------------------
+ * active_mask：当前已经确认且尚未清除的全部故障；
+ * latched_mask：需要人工清除的故障；
+ * critical_mask：会要求BMS进入FAULT状态的关键故障；
+ * recovery_ready_mask：恢复条件已经稳定、现在允许清除的故障；
+ * newly_confirmed_mask：只在故障刚确认的这一轮出现，用于生成事件；
+ * newly_cleared_mask：只在故障刚清除的这一轮出现，用于生成事件。
+ *
+ * 四、本模块不负责什么
+ * ------------------------------------------------------------
+ * 本模块不读取ADC寄存器，不控制蜂鸣器或LED，不发送CAN，也不写Flash。
+ * BmsTask读取本模块的结果后，才决定状态切换、报警、CAN通知和日志记录。
+ *
+ * 五、在整个项目中的数据流
+ * ------------------------------------------------------------
+ * TIM3每1ms触发ADC和DMA
+ *        ↓
+ * SensorTask换算并发布SensorSample_t快照
+ *        ↓
+ * BmsTask每10ms调用FaultManager_UpdateSensor()
+ *        ↓
+ * 生成OV、UV、OT等故障的触发条件和恢复条件
+ *        ↓
+ * FaultManager_UpdateCondition()更新每种故障的生命周期
+ *        ↓
+ * FaultManager_EndEvaluation()生成各类汇总掩码
+ *        ↓
+ * BmsTask根据快照进入FAULT、通知CanTask或产生Flash日志事件
+ *
+ * 六、测试注入
+ * ------------------------------------------------------------
+ * CLI可以强制指定传感器类故障的“触发条件”为1，但不会修改真实ADC值和
+ * SensorSample_t。这样可以验证完整故障流程，同时保留真实测量现场。
  */
 
 #include "app_fault_manager.h"
@@ -38,13 +68,17 @@ FaultManager_EndEvaluation()
 #include "task.h"
 
 /*
- * FaultConfig_t保存的是某种故障的固定规则，不是运行过程中不断变化的数据
-    | 字段         | 过压配置示例 |
-    | `mask`       | `0x0001`    |
-    | `confirm_ms` | `500ms`     |
-    | `recovery_confirm_ms`  |  `1000ms` |
-    | `level`      | `CRITICAL` |
-    | `manual_clear`  |  `1` |
+ * FaultConfig_t：一种故障的固定配置。
+ *
+ * 这些字段描述“规则”，运行过程中不会变化；某项故障当前处于什么状态，
+ * 则保存在g_fault_manager.items[]中。
+ *
+ * 以过压为例：
+ * mask=FAULT_MASK_OV          表示过压占故障码bit0；
+ * confirm_ms=500              表示过压连续500ms才正式确认；
+ * recovery_confirm_ms=1000    表示恢复条件连续1000ms才允许清除；
+ * level=FAULT_LEVEL_CRITICAL  表示它会要求BMS进入FAULT；
+ * manual_clear=1              表示恢复稳定后仍需要按恢复键。
  */
 typedef struct
 {
@@ -61,37 +95,63 @@ typedef struct
 } FaultConfig_t;
 
 /*
- * 当前启用的传感器故障配置。
- * 数值是项目演示标定，不代表量产电池安全标定。
+ * 十种故障的配置表。
+ *
+ * 数组下标必须与FaultId_t枚举顺序严格一致：items[id]、配置[id]和故障名称
+ * 都依靠同一个id对应。如果改变FaultId_t顺序，必须同时调整本表。
+ *
+ * confirm_ms为0的故障会在条件出现时立即确认，例如ADC超时和CAN Bus-Off；
+ * WARNING故障只记录和上报，CRITICAL故障会参与BMS故障状态判断。
+ * 当前阈值和时间用于毕业设计原型验证，不代表量产电池安全标定。
  */
 static const FaultConfig_t g_fault_config[FAULT_ID_COUNT] =
 {
-    // mask                确认时间 恢复时间 等级                人工清除
+    // 故障位               确认时间 恢复时间 等级                人工清除
+    // 电池过压：连续异常500ms确认，恢复稳定后需要人工清除。
     {FAULT_MASK_OV,          500U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // 电池欠压：连续异常500ms确认，恢复稳定后需要人工清除。
     {FAULT_MASK_UV,          500U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // 电池过温：连续异常500ms确认，恢复稳定后需要人工清除。
     {FAULT_MASK_OT,          500U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // NTC开路：Sensor分类结果持续500ms后确认。
     {FAULT_MASK_NTC_OPEN,    500U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // NTC短路：Sensor分类结果持续500ms后确认。
     {FAULT_MASK_NTC_SHORT,   500U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // 快照字段矛盾：比物理阈值故障更快确认，指出数据本身不可信。
     {FAULT_MASK_SENSOR_DATA, 100U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // 100ms内没有新鲜快照：立即确认，防止继续使用过期测量值。
     {FAULT_MASK_ADC_TIMEOUT,   0U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // 上电自检失败：立即确认，由BMS自检流程提供条件。
     {FAULT_MASK_SELF_CHECK,    0U, 1000U, FAULT_LEVEL_CRITICAL, 1U},
+    // CAN错误率升高但未离线：先作为警告，恢复后自动清除。
     {FAULT_MASK_CAN_DEGRADED,500U, 1000U, FAULT_LEVEL_WARNING,  0U},
+    // CAN控制器进入Bus-Off：立即确认，恢复稳定后仍需人工清除。
     {FAULT_MASK_CAN_BUS_OFF,   0U, 1000U, FAULT_LEVEL_CRITICAL, 1U}
 };
 
 /*
- * 管理器由本模块独占。
- * static防止其他模块绕过接口直接修改状态；Keil仍可在Symbols窗口中查看。
+ * g_fault_manager保存十种故障的运行状态和本轮汇总结果。
+ *
+ * BmsTask是唯一写入者。static限制其他.c文件直接访问，其他任务必须调用
+ * FaultManager_GetSnapshot()取得副本，避免外部代码绕过生命周期规则改状态。
  */
 static FaultManagerSnapshot_t g_fault_manager;
 
 /*
- * 非0位表示测试时强制对应故障的触发条件成立。
- * 非static便于Keil Watch确认当前是否仍开启注入。
+ * CLI故障注入掩码。
+ *
+ * 某一位为1时，只会在UpdateCondition()入口把该故障的trip_condition强制
+ * 设为1，确认时间、锁存和恢复过程仍然照常执行。变量公开是为了Keil Watch
+ * 观察，业务代码应通过Set/Get接口访问。
  */
 volatile uint16_t g_fault_inject_mask = FAULT_MASK_NONE;
 
-// 将一个故障项恢复为CLEAR；保留occurrence_count，便于统计本次上电确认次数。
+/*
+ * 把一个FaultItem_t恢复到“没有故障”的初始状态。
+ *
+ * 清除状态和本轮计时，但故意保留occurrence_count，因为它统计的是本次上电
+ * 期间该故障总共确认过多少次，而不是当前是否存在故障。
+ */
 static void FaultItem_SetClear(FaultItem_t *item)
 {
     item->state = FAULT_STATE_CLEAR;
@@ -101,7 +161,14 @@ static void FaultItem_SetClear(FaultItem_t *item)
     item->recovery_ready = 0U;
 }
 
-// 把一个故障从PENDING或立即触发状态转为正式确认，并产生一次“新确认”事件。
+/*
+ * 正式确认一种故障。
+ *
+ * 调用时机有两种：confirm_ms为0时立即调用，或者PENDING持续时间达到要求
+ * 后调用。除了把状态改成CONFIRMED，还会增加发生次数，并在
+ * newly_confirmed_mask中置位。后者使BmsTask只生成一次日志，而不会在故障
+ * 持续期间每10ms重复记录。
+ */
 static void FaultItem_Confirm(FaultId_t id,
                               FaultItem_t *item,
                               uint32_t now_ms)
@@ -121,7 +188,13 @@ static void FaultItem_Confirm(FaultId_t id,
     g_fault_manager.newly_confirmed_mask |= g_fault_config[id].mask;
 }
 
-// 清除一个已经确认的故障，并产生一次“新清除”事件。
+/*
+ * 正式清除一种已确认故障。
+ *
+ * 清除前，调用者必须已经检查恢复时间和人工清除条件。本函数在
+ * newly_cleared_mask中置位，使BmsTask能够保存一条“故障恢复”日志，随后
+ * 再把该故障项恢复为CLEAR。
+ */
 static void FaultItem_ClearConfirmed(FaultId_t id,
                                      FaultItem_t *item)
 {
@@ -130,7 +203,13 @@ static void FaultItem_ClearConfirmed(FaultId_t id,
 }
 
 
-/// 上电调用一次：清空全部故障状态、计时、计数和汇总掩码。
+/*
+ * FaultManager_Init()：故障管理器上电初始化。
+ *
+ * 调用位置：main()创建FreeRTOS任务之前。
+ * 作用：让每种故障都从CLEAR开始，清空计时、发生次数、汇总掩码和测试注入。
+ * 该函数只在初始化阶段调用，正常10ms评估不能重复调用，否则会丢失故障。
+ */
 void FaultManager_Init(void)
 {
     uint8_t i;
@@ -151,6 +230,13 @@ void FaultManager_Init(void)
     g_fault_inject_mask = FAULT_MASK_NONE;
 }
 
+/*
+ * 开始一轮故障评估。
+ *
+ * newly_confirmed_mask和newly_cleared_mask表示“这一轮刚发生的边沿”，只能
+ * 保留一个BmsTask周期。因此每轮检查所有故障以前，必须先把这两个量清零。
+ * active_mask等持续状态不会在这里清除，它们在EndEvaluation()中重新汇总。
+ */
 void FaultManager_BeginEvaluation(void)
 {
     /*
@@ -163,9 +249,27 @@ void FaultManager_BeginEvaluation(void)
 
 
 /*
- * 故障管理器的核心。它解决的问题是：
- * 给它“某种故障当前是否触发、是否达到恢复条件、当前时间”，
- * 它负责让该故障在确认、保持和恢复状态之间切换。
+ * FaultManager_UpdateCondition()：通用的单故障生命周期状态机。
+ *
+ * 输入：
+ * id                 要更新哪一种故障；
+ * trip_condition     当前是否满足故障触发条件，1=异常；
+ * recovery_condition 当前是否进入安全恢复范围，1=满足恢复条件；
+ * now_ms             当前毫秒时间，用于计算条件持续时间。
+ *
+ * trip_condition和recovery_condition不是简单的逻辑取反。以过压为例：
+ * 电压>4.20V时trip=1；电压<4.10V时recovery=1；4.10～4.20V时两者都是0。
+ * 中间这段迟滞区可避免电压在阈值附近抖动时反复确认和恢复。
+ *
+ * 过压实际例子：
+ * 0ms测得4.25V      CLEAR→PENDING，记录开始时间；
+ * 300ms仍为4.25V    只更新pending_ms，尚未正式故障；
+ * 500ms仍为4.25V    PENDING→CONFIRMED，并产生一次新确认位；
+ * 后来降到4.05V     CONFIRMED→RECOVERY_PENDING；
+ * 4.05V保持1000ms   recovery_ready=1，但人工故障仍保持活动；
+ * 用户按恢复键      RequestManualClear()才把它清除。
+ *
+ * 输出没有使用返回值，而是更新g_fault_manager.items[id]以及新确认/新清除位。
  */
 void FaultManager_UpdateCondition(FaultId_t id,
                                   uint8_t trip_condition,   //表示当前是否满足触发条件：1：当前异常；0：当前不满足触发条件
@@ -201,6 +305,7 @@ void FaultManager_UpdateCondition(FaultId_t id,
 
     switch (item->state)
     {
+        /* 当前没有已确认故障，等待第一次异常出现。 */
         case FAULT_STATE_CLEAR:
             item->pending_ms = 0U;
             item->recovery_ms = 0U;
@@ -221,6 +326,7 @@ void FaultManager_UpdateCondition(FaultId_t id,
             }
             break;
 
+        /* 异常已经出现，但还在等待确认时间，用来过滤瞬态干扰。 */
         case FAULT_STATE_PENDING:
             if (trip_condition == 0U)
             {
@@ -246,6 +352,7 @@ void FaultManager_UpdateCondition(FaultId_t id,
             }
             break;
 
+        /* 故障已经生效；只有进入恢复范围后才开始计算恢复时间。 */
         case FAULT_STATE_CONFIRMED:
             item->pending_ms = config->confirm_ms;
             item->recovery_ms = 0U;
@@ -264,6 +371,7 @@ void FaultManager_UpdateCondition(FaultId_t id,
             }
             break;
 
+        /* 数值已经进入恢复范围，正在确认这种恢复是否能够稳定保持。 */
         case FAULT_STATE_RECOVERY_PENDING:
             /*
              * 原故障重新出现，或者恢复条件失去，
@@ -306,12 +414,16 @@ void FaultManager_UpdateCondition(FaultId_t id,
 }
 
 /*
- * 汇总每种故障的独立状态，生成active、latched、critical和recovery_ready掩码。
- * 先把旧的汇总结果清零
- *        ↓
- * 依次检查8种故障
- *       ↓
- * 根据每种故障的状态和配置设置对应掩码
+ * FaultManager_EndEvaluation()：把十个独立故障项汇总成对外故障码。
+ *
+ * items[]适合查看某一种故障的详细状态，但状态机、CAN和CLI需要快速知道
+ * “目前有哪些故障”。因此本函数遍历全部故障，将对应位组合成四个掩码。
+ *
+ * 例如过压与过温可以同时存在，此时：
+ * active_mask = FAULT_MASK_OV | FAULT_MASK_OT = 0x0001 | 0x0004 = 0x0005。
+ *
+ * 每轮都先清零再重新生成，保证已经清除的故障位不会残留。PENDING还不是
+ * 正式故障，因此不会进入任何对外活动故障掩码。
  */
 
 void FaultManager_EndEvaluation(void)
@@ -361,9 +473,14 @@ void FaultManager_EndEvaluation(void)
 }
 
 /*
- * 检查快照字段之间是否自洽。
- * NTC开路或短路时temperature_valid为0是预期结果，
- * 不能再重复报告为SENSOR_DATA故障。
+ * FaultManager_IsSampleConsistent()：检查一帧快照内部是否自洽。
+ *
+ * 它检查的是“数据结构是否可信”，不是检查电压或温度是否超过安全阈值。
+ * 例如电压4.30V虽然会触发OV，但只要ADC和有效标志正确，它仍是一帧自洽
+ * 数据，不应同时报告SENSOR_DATA。
+ *
+ * NTC被分类为开路或短路时，temperature_valid=0是预期关系；只有NTC分类
+ * 正常却没有有效温度，或者原始ADC越界等矛盾情况，才判为不自洽。
  */
 static uint8_t FaultManager_IsSampleConsistent(const SensorSample_t *sample)
 {
@@ -394,38 +511,35 @@ static uint8_t FaultManager_IsSampleConsistent(const SensorSample_t *sample)
 }
 
 /*
- * 把一帧Sensor Service快照转换为完整的传感器故障矩阵。
- * 物理量无效时，OV/UV/OT既不继续确认，也不允许进入恢复。
- * 
- * FaultManager_UpdateSensor()负责把一帧 SensorSample_t 转换成各种故障的布尔条件：
- * 真实测量数据
-    ↓
- *这帧数据存在吗？
-    ↓
- *这帧数据过期了吗？
-    ↓
- *字段之间是否自洽？
-    ↓
- *电压和温度能不能用于故障判断？
-    ↓
- *生成OV、UV、OT、NTC、数据异常、ADC超时条件
-    ↓
- *交给FaultManager_UpdateCondition()处理生命周期
+ * FaultManager_UpdateSensor()：把一帧传感器快照转换成故障条件。
+ *
+ * 本函数是Sensor模块和通用故障状态机之间的适配层。执行顺序如下：
+ *
+ * SensorSample_t快照
+ *      ↓ 是否存在且sequence有效
+ * present
+ *      ↓ 时间戳距现在是否小于100ms
+ * fresh
+ *      ↓ ADC、有效标志和NTC分类是否互相一致
+ * consistent
+ *      ↓ 生成每种故障的trip/recovery布尔条件
+ * UpdateCondition()分别更新OV、UV、OT、NTC、数据异常和ADC超时
+ *      ↓
+ * EndEvaluation()生成汇总掩码
+ *
+ * 为什么要先判断数据可用性：如果ADC已经停止，最后一帧恰好为4.30V，不能
+ * 永远拿这帧旧数据继续判断过压；此时应报告ADC_TIMEOUT。物理量不可用时，
+ * OV、UV、OT既不继续确认，也不根据无效值执行恢复。
+ *
+ * 本函数只更新七种传感器相关故障。SELF_CHECK、CAN_DEGRADED和CAN_BUS_OFF
+ * 的条件由BMS模块取得自检和CAN驱动状态后，再调用UpdateCondition()更新。
+ * 最后BMS模块会再次调用EndEvaluation()，把十种故障统一汇总。
  */
 void FaultManager_UpdateSensor(const SensorSample_t *sample,    //传感器快照地址
                                uint8_t sample_available,    //是否成功接收到一帧快照
                                uint32_t now_ms)
 {
-    /*
-     *不是有数据就能判读故障，还需经过：
-     *存在
-        ↓
-     *新鲜
-        ↓
-     *对应物理量有效
-        ↓
-     *才允许比较阈值
-     */
+    /* 中间变量把“存在、新鲜、自洽、可用于物理判断”四层含义分开。 */
     uint8_t present;    //有没有一帧已发布的数据？
     uint8_t fresh;  //这帧数据是否新鲜？(年龄<100ms)
     uint8_t consistent; //快照中的字段是否互相符合逻辑？
@@ -510,8 +624,8 @@ void FaultManager_UpdateSensor(const SensorSample_t *sample,    //传感器快�
     FaultManager_UpdateCondition(
         FAULT_ID_ADC_TIMEOUT,
         // 没有快照或快照年龄达到100ms时立即确认ADC超时。
-        (uint8_t)(fresh == 0U),
-        (uint8_t)(fresh != 0U),
+        (uint8_t)(fresh == 0U), //fresh = 0：没有快照，或者快照年龄大于等于100ms
+        (uint8_t)(fresh != 0U), //fresh = 1：存在快照，并且快照年龄小于100ms
         now_ms);
 
     // 所有传感器故障更新完成后，统一重建对外掩码。
@@ -520,6 +634,18 @@ void FaultManager_UpdateSensor(const SensorSample_t *sample,    //传感器快�
 
 
 
+/*
+ * FaultManager_RequestManualClear()：处理一次人工恢复请求。
+ *
+ * requested_mask表示用户想清除哪些故障，并不代表这些故障一定会被清除。
+ * 只有同时满足以下三项的位才进入eligible_mask：
+ * 1. 本次确实请求清除；
+ * 2. 该故障配置为人工锁存；
+ * 3. 恢复条件已经稳定达到规定时间。
+ *
+ * 示例：请求清除OV和UV，即requested_mask=0x0003；如果只有OV恢复就绪，
+ * eligible_mask最终只有0x0001，返回值也为0x0001，UV仍保持活动。
+ */
 uint16_t FaultManager_RequestManualClear(uint16_t requested_mask)
 {
     uint8_t i;
@@ -587,6 +713,13 @@ uint8_t FaultManager_GetSnapshot(
 }
 
 
+/*
+ * 设置CLI测试注入掩码。
+ *
+ * FAULT_INJECT_ALLOWED_MASK会过滤SELF_CHECK和CAN硬件类故障，避免测试命令
+ * 冒充真实硬件状态。传入0表示停止所有注入；注入只改变故障条件，不改变
+ * SensorTask发布的真实电压和温度。
+ */
 void FaultManager_SetInjectionMask(uint16_t mask)
 {
     /* 过滤不允许注入的位，避免伪造SELF_CHECK或真实CAN硬件状态。 */
@@ -594,8 +727,8 @@ void FaultManager_SetInjectionMask(uint16_t mask)
 }
 
 
+/* 返回当前有效的测试注入位，供CLI显示和故障日志标记来源。 */
 uint16_t FaultManager_GetInjectionMask(void)
 {
     return g_fault_inject_mask;
 }
-

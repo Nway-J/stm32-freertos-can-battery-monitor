@@ -7,11 +7,11 @@
  * 1. 读取Sensor Service发布的最新电压和温度快照；
  * 2. 读取BMS当前监测状态和活动故障状态；
  * 3. 把业务数据交给CAN Protocol组装成标准报文；
- * 4. 管理三类报文各自的Alive Counter；
+ * 4. 管理四类报文各自的Alive Counter；
  * 5. 调用CAN BSP把组装完成的报文发送到硬件。
  *
  * 当前数据流：
- * Sensor快照 / BMS状态
+ * Sensor/Current/SOC快照 / BMS状态
  *          ↓
  * AppCAN_Send...()
  *          ↓
@@ -34,6 +34,8 @@
 #include "app_can_service.h"
 
 #include "app_sensor.h"
+#include "app_current.h"
+#include "app_soc.h"
 #include "app_bms_state.h"
 
 #include "bsp_can.h"
@@ -59,47 +61,12 @@ volatile uint8_t g_can_302_alive_counter = 0U;
  */
 volatile uint8_t g_can_303_alive_counter = 0U;
 
-
 /*
- * 根据单体电池电压估算用于CAN显示的SOC。
- *
- * 当前采用简化线性估算：
- * 接近满电电压时显示100%，接近最低电压时显示0%。
- *
- * 该结果只用于当前演示系统的状态显示，
- * 不等同于真实BMS使用的库仑积分或模型SOC。
+ * 0x304电流/功率报文使用独立Alive Counter。
+ * ECU-B因此可以判断电流报文本身是否跳号，不受其他报文周期影响。
  */
-static uint8_t AppCAN_EstimateSoc(float cell_voltage_v)
-{
-    float soc;
+volatile uint8_t g_can_304_alive_counter = 0U;
 
-    if (cell_voltage_v >= 4.15f)
-    {
-        return 100U;
-    }
-
-    if (cell_voltage_v <= 3.05f)
-    {
-        return 0U;
-    }
-
-    soc =
-        (cell_voltage_v - 3.0f) /
-        1.2f *
-        100.0f;
-
-    if (soc > 100.0f)
-    {
-        soc = 100.0f;
-    }
-
-    if (soc < 0.0f)
-    {
-        soc = 0.0f;
-    }
-
-    return (uint8_t)(soc + 0.5f);
-}
 
 /*
  * 获取一帧存在且年龄小于100ms的Sensor快照。
@@ -111,11 +78,12 @@ static uint8_t AppCAN_GetFreshSensorSample(
     SensorSample_t *sample)
 {
     if ((sample == 0) ||
-        (Sensor_GetLatest(sample) == 0U))
+        (Sensor_GetLatestDisplay(sample) == 0U))
     {
         return 0U;
     }
 
+    //根据时间戳计算快照是否仍在允许年龄内
     return Sensor_IsFresh(
         sample,
         GetTick(),
@@ -129,28 +97,36 @@ static uint8_t AppCAN_GetFreshSensorSample(
  */
 void AppCAN_SendVoltageStatus(void)
 {
-    CAN_Frame_t tx;
-    SensorSample_t sample;
-    uint16_t cell_mv;
-    uint8_t soc;
-    uint8_t monitor_status;
+    CAN_Frame_t tx;             /* 即将交给CAN BSP发送的8字节0x301帧。 */
+    SensorSample_t sample;      /* SensorTask发布的最新电压快照副本。 */
+    SocSnapshot_t soc_snapshot; /* 用于获取最近SOH结果；无效时不阻止电压发送。 */
+    uint16_t cell_mv;           /* CAN协议使用的整数毫伏值。 */
+    uint8_t soh;                /* CAN使用整数SOH；0xFF表示尚未学习。 */
+    uint8_t monitor_status;     /* ECU-B显示使用的监测/空闲状态。 */
 
+    //AppCAN_GetFreshSensorSample--获取一帧存在且年龄小于100ms的Sensor快照
     if ((AppCAN_GetFreshSensorSample(&sample) == 0U) ||
         (sample.voltage_valid == 0U))
     {
         return;
     }
 
+    /* V转mV并四舍五入；SOH无效时使用协议无效值0xFF。 */
     cell_mv = (uint16_t)(sample.cell_voltage_v * 1000.0f + 0.5f);
-    soc = AppCAN_EstimateSoc(
-        sample.cell_voltage_v);
+    soh = 0xFFU;
+    if ((Soc_GetSnapshot(&soc_snapshot) != 0U) &&
+        (soc_snapshot.soh_valid != 0U))
+    {
+        soh = (uint8_t)(
+            (soc_snapshot.soh_centi_percent + 50U) / 100U);
+    }
     monitor_status = ((BMS_GetState() == BMS_MONITOR) ||
                       (BMS_GetState() == BMS_FAULT)) ?
                      CAN_STATUS_MONITOR : CHG_STATE_IDLE;
 
     BMS_PackVoltage(&tx,
                     cell_mv,
-                    soc,
+                    soh,
                     monitor_status,
                     g_can_301_alive_counter);
 
@@ -158,6 +134,53 @@ void AppCAN_SendVoltageStatus(void)
     g_can_301_alive_counter =
         (uint8_t)((g_can_301_alive_counter + 1U) & CAN_301_ALIVE_MASK);
 
+    (void)CAN1_Send(&tx);
+}
+
+/*
+ * 把uA/uW四舍五入换算为CAN使用的mA/mW。
+ * 负数单独处理，保证正负数采用相同的四舍五入规则。
+ */
+static int32_t AppCAN_MicroToMilli(int32_t value)
+{
+    if (value >= 0L)
+    {
+        return (value + 500L) / 1000L;
+    }
+    return -(((-value) + 500L) / 1000L);
+}
+
+void AppCAN_SendCurrentStatus(void)
+{
+    CAN_Frame_t tx;         /* 即将发送的0x304电流/功率报文。 */
+    CurrentSample_t sample; /* CurrentTask发布的完整测量副本。 */
+    SocSnapshot_t soc_snapshot; /* 与电流一起发送的最新SOC。 */
+    uint8_t soc = 0xFFU;    /* SOC无效时仍发送电流，Byte5置0xFF。 */
+
+    /* 无快照或年龄超过100ms时不发送，避免把旧电流包装成实时数据。 */
+    if ((Current_GetLatestDisplay(&sample) == 0U) ||
+        (Current_IsFresh(&sample, GetTick(), 100U) == 0U))
+    {
+        return;
+    }
+
+    if (Soc_GetSnapshot(&soc_snapshot) != 0U)
+    {
+        soc = (uint8_t)(
+            (soc_snapshot.soc_centi_percent + 50U) / 100U);
+    }
+
+    /* 协议层负责16位饱和、补码、大端布局、Alive和CRC8。 */
+    BMS_PackCurrent(&tx,
+                    AppCAN_MicroToMilli(sample.current_uA),
+                    AppCAN_MicroToMilli(sample.power_uW),
+                    soc,
+                    g_can_304_alive_counter);
+
+    /* 每实际组装一帧才递增；低四位使15之后自然回到0。 */
+    g_can_304_alive_counter =
+        (uint8_t)((g_can_304_alive_counter + 1U) & CAN_304_ALIVE_MASK);
+    /* 发送结果由CAN底层诊断统计；不阻塞重发这份旧测量。 */
     (void)CAN1_Send(&tx);
 }
 

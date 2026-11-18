@@ -5,7 +5,7 @@
  *
  * 模块职责：
  * 1. 定义关键任务的健康心跳位；
- * 2. 接收Sensor、BMS和CAN任务的运行心跳；
+ * 2. 接收Sensor、Current、BMS和CAN任务的运行心跳；
  * 3. 对外提供100ms健康检查入口；
  * 4. 只有关键任务全部正常时才允许刷新IWDG。
  *
@@ -34,6 +34,9 @@
  */
 #define HEALTH_SOURCE_CAN          ((uint8_t)0x04U)
 
+/* CurrentTask完成一次有界业务循环后上报，不代表INA226数据一定有效。 */
+#define HEALTH_SOURCE_CURRENT      ((uint8_t)0x08U)
+
 
 /*
  * 每个100ms检查窗口中必须出现的全部关键任务心跳。
@@ -41,12 +44,15 @@
  * BMS    = 0x02  二进制：0000 0010
  * CAN    = 0x04  二进制：0000 0100
  * --------------------------------
- * 合计   = 0x07  二进制：0000 0111
+ * Current= 0x08  二进制：0000 1000
+ * --------------------------------
+ * 合计   = 0x0F  二进制：0000 1111
  */
 #define HEALTH_REQUIRED_MASK       \
     ((uint8_t)(HEALTH_SOURCE_SENSOR | \
                HEALTH_SOURCE_BMS | \
-               HEALTH_SOURCE_CAN))
+               HEALTH_SOURCE_CAN | \
+               HEALTH_SOURCE_CURRENT))
 
 
 /* 当前检查窗口中已经收到的心跳。 */
@@ -84,4 +90,3 @@ void HealthMonitor_Run(void);
 
 
 #endif
-

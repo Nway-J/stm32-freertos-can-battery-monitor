@@ -77,9 +77,3 @@ uint8_t KEY_Read(uint8_t key_id)
     // 非法按键编号统一返回未按下。
     return 0;
 }
-
-
-
-
-
-

@@ -56,9 +56,9 @@ void ADC_DMA_Init(void)
 	DMA1_Channel1->CNDTR = ADC_BUF_SIZE;
 	
 	DMA1_Channel1->CCR |= (1 << 7);     // MINC--地址递增
-  DMA1_Channel1->CCR |= (1 << 5);     // CIRC--循环
-  DMA1_Channel1->CCR |= (1 << 8);     // PSIZE=16--外设数据宽度16位
-  DMA1_Channel1->CCR |= (1 << 10);    // MSIZE=16--存储数据宽度16位
+   DMA1_Channel1->CCR |= (1 << 5);     // CIRC--循环
+   DMA1_Channel1->CCR |= (1 << 8);     // PSIZE=16--外设数据宽度16位
+   DMA1_Channel1->CCR |= (1 << 10);    // MSIZE=16--存储数据宽度16位
 
 	//10.DMA传输完成中断/半传输中断
 	DMA1_Channel1->CCR |= (1<<2);

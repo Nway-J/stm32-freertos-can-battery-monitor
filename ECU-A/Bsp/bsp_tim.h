@@ -7,4 +7,3 @@ void TIM3_Init(void);
 uint32_t GetTick(void);
 
 #endif
-

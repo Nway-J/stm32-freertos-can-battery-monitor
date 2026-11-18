@@ -71,7 +71,7 @@ typedef enum
     FAULT_ID_SENSOR_DATA,
     // 超过允许时间没有得到新鲜ADC快照。
     FAULT_ID_ADC_TIMEOUT,
-    // 上电自检失败；当前只预留，后续由自检流程接入。
+    // 上电自检失败；由BMS自检结果提交，失败后保持到系统复位。
     FAULT_ID_SELF_CHECK,
     // CAN错误计数较高，通信处于降级状态。
     FAULT_ID_CAN_DEGRADED,

@@ -73,9 +73,17 @@ uint8_t Sensor_ServiceUpdate(uint32_t now_ms);
 /* 有快照时复制到调用者并返回1；尚无快照或参数为空时返回0。 */
 uint8_t Sensor_GetLatest(SensorSample_t *sample);
 
+/*
+ * 复制供CLI和CAN显示使用的快照。
+ * 其中电池电压是最近16个有效样本的滑动平均值；时间戳、序号、
+ * 温度和有效标志仍来自最新一帧。保护判断、SOC和SOH不得使用本接口。
+ */
+uint8_t Sensor_GetLatestDisplay(SensorSample_t *sample);
+
 /* 判断快照年龄是否未超过允许值；没有快照或参数为空时返回0。 */
 uint8_t Sensor_IsFresh(const SensorSample_t *sample,
                        uint32_t now_ms,
                        uint32_t max_age_ms);
+
 
 #endif

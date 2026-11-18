@@ -23,7 +23,7 @@
 | USE_TIMERS | 1 → 0 | 周期任务自行等待，无软件定时器任务 |
 | TIMER_TASK_PRIORITY | MAX_PRIORITIES-1 → 3 | 定时器关闭时此值不生效 |
 | USE_STREAM_BUFFERS | 1 → 0 | USART采用自编环形缓冲 |
-| TOTAL_HEAP_SIZE | 4096 → 8192字节 | 六个任务栈与TCB等动态分配 |
+| TOTAL_HEAP_SIZE | 4096 → 8192字节 | 七个应用任务栈与TCB等动态分配 |
 | ENABLE_HEAP_PROTECTOR | 0 → 1 | 提升堆指针破坏可检测性 |
 | KERNEL_INTERRUPT_PRIORITY | 0 → 15<<4 | 内核异常使用最低硬件优先级 |
 | MAX_SYSCALL_INTERRUPT_PRIORITY | 0 → 5<<4 | BASEPRI内核API中断边界 |

@@ -5,6 +5,8 @@
 *.uvguix.*
 *.uvoptx
 *.log
+**/Tests/*.exe
+keil_*.txt
 task_plan.md
 findings.md
 progress.md

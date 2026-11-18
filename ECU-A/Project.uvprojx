@@ -905,6 +905,46 @@
               <FilePath>.\App\app_sensor.h</FilePath>
             </File>
             <File>
+              <FileName>app_current.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\App\app_current.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_current.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\App\app_current.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_soc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\App\app_soc.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_soc.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\App\app_soc.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_soc_storage.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\App\app_soc_storage.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_soc_storage.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\App\app_soc_storage.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_flash_access.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\App\app_flash_access.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_flash_access.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\App\app_flash_access.h</FilePath>
+            </File>
+            <File>
               <FileName>app_fault_manager.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\App\app_fault_manager.c</FilePath>
@@ -970,6 +1010,26 @@
               <FilePath>.\Bsp\bsp_adc_dma.h</FilePath>
             </File>
             <File>
+              <FileName>bsp_i2c2.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Bsp\bsp_i2c2.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_i2c2.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Bsp\bsp_i2c2.h</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_ina226.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Bsp\bsp_ina226.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_ina226.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Bsp\bsp_ina226.h</FilePath>
+            </File>
+            <File>
               <FileName>bsp_can.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Bsp\bsp_can.c</FilePath>
@@ -988,6 +1048,16 @@
               <FileName>bsp_gpio.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\Bsp\bsp_gpio.h</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_load_switch.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Bsp\bsp_load_switch.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_load_switch.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Bsp\bsp_load_switch.h</FilePath>
             </File>
             <File>
               <FileName>bsp_spi_flash.c</FileName>
