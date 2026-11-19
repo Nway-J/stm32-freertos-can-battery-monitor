@@ -135,8 +135,14 @@ static void TestDisplayVoltageUsesTenMillivoltDeadband(void)
 
 int main(void)
 {
+    SensorSample_t sample = {0};
+
     TestPartialAndFullWindow();
     TestDisplayVoltageUsesTenMillivoltDeadband();
+    sample.sequence = 1U;
+    sample.timestamp_ms = 1006U;
+    assert(Sensor_CalculateAgeMs(&sample, 1000U) == 0U);
+    assert(Sensor_CalculateAgeMs(&sample, 1016U) == 10U);
     puts("sensor display average tests passed");
     return 0;
 }

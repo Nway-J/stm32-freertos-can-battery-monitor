@@ -90,8 +90,7 @@ static uint16_t Soc_CalculateSohCenti(uint32_t capacity_uAh)
     return (uint16_t)(scaled / (uint64_t)SOC_RATED_CAPACITY_UAH);
 }
 
-static void Soc_UpdateSoh(int32_t current_uA,
-                          uint16_t cell_mv,
+static void Soc_UpdateSoh(uint16_t cell_mv,
                           uint8_t voltage_valid,
                           uint32_t timestamp_ms,
                           int64_t delta_uAs,
@@ -101,10 +100,13 @@ static void Soc_UpdateSoh(int32_t current_uA,
 
     if (g_soc_snapshot.soh_state == (uint8_t)SOH_STATE_WAIT_FULL)
     {
+        /*
+         * 当前充电模块在充满后直接停止内部充电，但INA226所在支路
+         * 仍可能长期显示约-170mA，不能用小电流作为满充必要条件。
+         * 因此本板级版本只使用持续高电压确认满充端点。
+         */
         if ((voltage_valid != 0U) &&
-            (cell_mv >= SOH_FULL_VOLTAGE_MV) &&
-            (current_uA >= -SOH_FULL_CURRENT_LIMIT_UA) &&
-            (current_uA <= SOH_FULL_CURRENT_LIMIT_UA))
+            (cell_mv >= SOH_FULL_VOLTAGE_MV))
         {
             if (g_soh_full_timing == 0U)
             {
@@ -118,6 +120,13 @@ static void Soc_UpdateSoh(int32_t current_uA,
                 g_soc_snapshot.soh_full_condition_ms = elapsed_ms;
                 if (elapsed_ms >= SOH_FULL_CONFIRM_MS)
                 {
+                    /*
+                     * 满充端点同时作为SOC的100%校准点，修正断电充电
+                     * 或历史积分误差造成的SOC偏低，并请求掉电保存。
+                     */
+                    g_soc_snapshot.remaining_uAs = SOC_FULL_CHARGE_UAS;
+                    g_soc_snapshot.soc_centi_percent = 10000U;
+                    g_soc_snapshot.save_pending = 1U;
                     g_soc_snapshot.soh_state =
                         (uint8_t)SOH_STATE_LEARNING;
                     g_soc_snapshot.soh_learning_uAs = 0LL;
@@ -402,8 +411,7 @@ void Soc_UpdateCurrent(int32_t current_uA,
     if (g_previous_sample_valid == 0U)
     {
         SOC_ENTER_CRITICAL();
-        Soc_UpdateSoh(current_uA,
-                      cell_mv,
+        Soc_UpdateSoh(cell_mv,
                       voltage_valid,
                       timestamp_ms,
                       0LL,
@@ -434,8 +442,7 @@ void Soc_UpdateCurrent(int32_t current_uA,
         SOC_EXIT_CRITICAL();
 
         SOC_ENTER_CRITICAL();
-        Soc_UpdateSoh(current_uA,
-                      cell_mv,
+        Soc_UpdateSoh(cell_mv,
                       voltage_valid,
                       timestamp_ms,
                       0LL,
@@ -470,15 +477,18 @@ void Soc_UpdateCurrent(int32_t current_uA,
 
     /* 在一个短临界区内同步更新电量、百分比、时间和诊断计数。 */
     SOC_ENTER_CRITICAL();
-    Soc_UpdateSoh(current_uA,
-                  cell_mv,
+    /*
+     * 先提交积分结果，再处理满充端点。这样本轮若完成60秒确认，
+     * Soc_UpdateSoh()写入的100%不会被校准前的局部结果覆盖。
+     */
+    g_soc_snapshot.remaining_uAs = remaining_uAs;
+    g_soc_snapshot.soc_centi_percent =
+        Soc_CalculateCentiPercent(remaining_uAs);
+    Soc_UpdateSoh(cell_mv,
                   voltage_valid,
                   timestamp_ms,
                   delta_uAs,
                   1U);
-    g_soc_snapshot.remaining_uAs = remaining_uAs;
-    g_soc_snapshot.soc_centi_percent =
-        Soc_CalculateCentiPercent(remaining_uAs);
     g_soc_snapshot.timestamp_ms = timestamp_ms;
     g_soc_snapshot.integration_count =
         Soc_IncrementSaturated(g_soc_snapshot.integration_count);

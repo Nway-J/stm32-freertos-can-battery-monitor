@@ -80,6 +80,13 @@ uint8_t Sensor_GetLatest(SensorSample_t *sample);
  */
 uint8_t Sensor_GetLatestDisplay(SensorSample_t *sample);
 
+/*
+ * 计算仅供诊断显示使用的快照年龄。
+ * 快照时间戳因任务切换略微超前时返回0，避免无符号下溢。
+ */
+uint32_t Sensor_CalculateAgeMs(const SensorSample_t *sample,
+                               uint32_t now_ms);
+
 /* 判断快照年龄是否未超过允许值；没有快照或参数为空时返回0。 */
 uint8_t Sensor_IsFresh(const SensorSample_t *sample,
                        uint32_t now_ms,

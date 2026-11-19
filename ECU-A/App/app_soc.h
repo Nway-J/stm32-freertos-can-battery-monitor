@@ -41,7 +41,6 @@
 
 /* 自动SOH学习的固定板级验收条件。 */
 #define SOH_FULL_VOLTAGE_MV          ((uint16_t)4180U)
-#define SOH_FULL_CURRENT_LIMIT_UA    ((int32_t)100000L)
 #define SOH_FULL_CONFIRM_MS          ((uint32_t)60000UL)
 #define SOH_EMPTY_VOLTAGE_MV         ((uint16_t)3000U)
 #define SOH_EMPTY_CONFIRM_MS         ((uint32_t)5000UL)

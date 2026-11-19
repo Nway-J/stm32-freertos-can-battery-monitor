@@ -322,6 +322,29 @@ uint8_t Sensor_GetLatestDisplay(SensorSample_t *sample)
     return sample_available;
 }
 
+uint32_t Sensor_CalculateAgeMs(const SensorSample_t *sample,
+                               uint32_t now_ms)
+{
+    int32_t signed_age_ms;
+
+    if ((sample == 0) || (sample->sequence == 0U))
+    {
+        return 0U;
+    }
+
+    /*
+     * 有符号解释可识别任务切换造成的几毫秒“未来时间戳”；
+     * 正常的32位Tick回绕仍能得到正确的小正数年龄。
+     */
+    signed_age_ms = (int32_t)(now_ms - sample->timestamp_ms);
+    if (signed_age_ms < 0)
+    {
+        return 0U;
+    }
+
+    return (uint32_t)signed_age_ms;
+}
+
 /* 根据时间戳计算快照是否仍在允许年龄内。 */
 uint8_t Sensor_IsFresh(const SensorSample_t *sample,
                        uint32_t now_ms,

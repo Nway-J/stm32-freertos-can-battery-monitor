@@ -246,6 +246,43 @@ static void TestAutomaticSohLearning(void)
     assert(request.learned_capacity_uAh == snapshot.soh_capacity_uAh);
 }
 
+static void TestFullConfirmationCalibratesSoc(void)
+{
+    SocPersistentState_t stored;
+    SocPersistentState_t request;
+    SocSnapshot_t snapshot;
+    uint32_t timestamp_ms = 0U;
+    uint32_t index;
+
+    (void)memset(&stored, 0, sizeof(stored));
+    stored.remaining_uAs = SOC_FULL_CHARGE_UAS / 2LL;
+    stored.soc_centi_percent = 5000U;
+    stored.rated_capacity_uAh = SOC_RATED_CAPACITY_UAH;
+
+    Soc_InitFromStored(&stored, 0U);
+    Soc_MarkPersisted(&stored, 0U);
+
+    /*
+     * 当前充电模块充满后INA226仍保持约-170mA，因此满充确认
+     * 不能依赖小电流条件，只能使用持续高电压。
+     */
+    Soc_UpdateCurrent(-170000L, 4180U, 1U, timestamp_ms);
+    for (index = 0U; index < 6000U; index++)
+    {
+        timestamp_ms += 10U;
+        Soc_UpdateCurrent(-170000L, 4180U, 1U, timestamp_ms);
+    }
+
+    snapshot = GetSoc();
+    assert(snapshot.soh_state == SOH_STATE_LEARNING);
+    assert(snapshot.remaining_uAs == SOC_FULL_CHARGE_UAS);
+    assert(snapshot.soc_centi_percent == 10000U);
+    assert(snapshot.save_pending == 1U);
+    assert(Soc_GetSaveRequest(&request) == 1U);
+    assert(request.remaining_uAs == SOC_FULL_CHARGE_UAS);
+    assert(request.soc_centi_percent == 10000U);
+}
+
 static void TestSohSaveRequestSurvivesOlderWrite(void)
 {
     SocPersistentState_t old_saved;
@@ -290,6 +327,7 @@ int main(void)
     TestDeadbandAndGap();
     TestTimestampWrapAndSaturation();
     TestPersistenceRequest();
+    TestFullConfirmationCalibratesSoc();
     TestAutomaticSohLearning();
     TestSohSaveRequestSurvivesOlderWrite();
     puts("SOC estimator tests passed");

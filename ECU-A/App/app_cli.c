@@ -155,7 +155,10 @@ static void CLI_PrintStatus(void)
     uint32_t age_ms;        /* 快照年龄，供观察是否出现采集停滞。 */
     uint32_t voltage_mv;    /* 电池电压换成mV，避免串口浮点格式问题。 */
     int32_t temperature_dC; /* 温度换成0.1℃，保留负温度的符号。 */
+    uint8_t sample_available;
 
+    /* 先复制快照再读时间，避免快照时间戳比已读取的now_ms更新。 */
+    sample_available = Sensor_GetLatestDisplay(&sample);
     now_ms = GetTick();
 
     printf("\r\n[STATUS] State=%s Fault=0x%04X Tick=%lums\r\n",
@@ -164,14 +167,13 @@ static void CLI_PrintStatus(void)
            (unsigned long)now_ms);
 
     /* 上电后尚无快照时不能使用sample中的未初始化字段。 */
-    if (Sensor_GetLatestDisplay(&sample) == 0U)
+    if (sample_available == 0U)
     {
         printf("[STATUS] Sensor=NO_DATA\r\n");
         return;
     }
 
-    /* unsigned时间差可跨Tick自然回绕；这里仅显示年龄，不负责超时判定。 */
-    age_ms = now_ms - sample.timestamp_ms;
+    age_ms = Sensor_CalculateAgeMs(&sample, now_ms);
 
     printf("[STATUS] Sequence=%lu Age=%lums ADC0=%u ADC1=%u\r\n",
            (unsigned long)sample.sequence,
